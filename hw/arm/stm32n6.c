@@ -30,6 +30,8 @@
 #include "hw/misc/stm32n6_csi.h"
 #include "hw/misc/stm32n6_pwr.h"
 #include "hw/misc/stm32n6_rcc.h"
+#include "hw/usb/hcd-dwc2.h"
+#include "hw/usb/stm32n6_udc.h"
 #include "hw/misc/stm32n6_usb.h"
 #include "hw/misc/unimp.h"
 #include "hw/misc/stm32n6_xspi.h"
@@ -132,7 +134,7 @@ static const struct GpioMap {
 #define N6_USB1_IRQ     177
 #define N6_USB2_IRQ     178
 #define N6_USBPHYC1_BASE 0x4803FC00
-#define N6_USBPHYC2_BASE 0x480A0000
+#define N6_USBPHYC2_BASE 0x480C0000
 
 #define N6_CSI_BASE     0x48006000
 #define N6_CSI_IRQ      47
@@ -308,19 +310,49 @@ static void create_rcc(STM32N6MachineState *s)
                                                  N6_RCC_IRQ));
 }
 
-static void create_usb(STM32N6MachineState *s, const char *name,
-                       hwaddr base, int irq)
+/*
+ * USB1 is the device side: the DWC2 gadget core. USB2 is the host side:
+ * QEMU's generic DWC2 host controller, so one guest can close its own
+ * USB loop (tinyusb device on USB1 enumerated by a host driver on USB2,
+ * over an emulated cable through the auto-inserted USB hub).
+ */
+static void create_usb(STM32N6MachineState *s, BusState *host_bus)
 {
-    DeviceState *dev = qdev_new(TYPE_STM32N6_USB);
+    DeviceState *udc = qdev_new(TYPE_STM32N6_UDC);
+    DeviceState *gadget = qdev_new(TYPE_STM32N6_UDC_GADGET);
     SysBusDevice *sbd;
 
-    qdev_prop_set_uint32(dev, "fifo-depth", STM32N6_USB_FIFO_DEPTH_DEFAULT);
-    sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
-    sbd = SYS_BUS_DEVICE(dev);
-    sysbus_mmio_map(sbd, 0, base);
-    map_secure_alias(s, name, sysbus_mmio_get_region(sbd, 0), base);
-    qdev_connect_gpio_out_named(dev, STM32N6_USB_IRQ_NAME, 0,
-                                qdev_get_gpio_in(DEVICE(&s->armv7m), irq));
+    qdev_prop_set_uint32(udc, "fifo-depth", STM32N6_UDC_FIFO_DEPTH_DEFAULT);
+    sysbus_realize_and_unref(SYS_BUS_DEVICE(udc), &error_fatal);
+    sbd = SYS_BUS_DEVICE(udc);
+    sysbus_mmio_map(sbd, 0, N6_USB1_BASE);
+    map_secure_alias(s, "stm32n6.usb1", sysbus_mmio_get_region(sbd, 0),
+                     N6_USB1_BASE);
+    qdev_connect_gpio_out_named(udc, STM32N6_UDC_IRQ_NAME, 0,
+                                qdev_get_gpio_in(DEVICE(&s->armv7m),
+                                                 N6_USB1_IRQ));
+
+    object_property_set_link(OBJECT(gadget), "udc", OBJECT(udc),
+                             &error_abort);
+    qdev_realize(DEVICE(gadget), host_bus, &error_fatal);
+    object_unref(OBJECT(gadget));
+}
+
+static BusState *create_usb_host(STM32N6MachineState *s)
+{
+    DeviceState *dwc2 = qdev_new(TYPE_DWC2_USB);
+    SysBusDevice *sbd;
+
+    object_property_add_const_link(OBJECT(dwc2), "dma-mr",
+                                   OBJECT(get_system_memory()));
+    sysbus_realize_and_unref(SYS_BUS_DEVICE(dwc2), &error_fatal);
+    sbd = SYS_BUS_DEVICE(dwc2);
+    sysbus_mmio_map(sbd, 0, N6_USB2_BASE);
+    map_secure_alias(s, "stm32n6.usb2", sysbus_mmio_get_region(sbd, 0),
+                     N6_USB2_BASE);
+    sysbus_connect_irq(sbd, 0, qdev_get_gpio_in(DEVICE(&s->armv7m),
+                                                N6_USB2_IRQ));
+    return QLIST_FIRST(&DEVICE(dwc2)->child_bus);
 }
 
 static void create_usb_phyc(STM32N6MachineState *s, const char *name,
@@ -421,8 +453,11 @@ static void stm32n6_machine_init(MachineState *machine)
     create_csi(s);
     create_pwr(s);
     create_rcc(s);
-    create_usb(s, "stm32n6.usb1", N6_USB1_BASE, N6_USB1_IRQ);
-    create_usb(s, "stm32n6.usb2", N6_USB2_BASE, N6_USB2_IRQ);
+    {
+        BusState *host_bus = create_usb_host(s);
+
+        create_usb(s, host_bus);
+    }
     create_usb_phyc(s, "stm32n6.usbphyc1", N6_USBPHYC1_BASE);
     create_usb_phyc(s, "stm32n6.usbphyc2", N6_USBPHYC2_BASE);
 

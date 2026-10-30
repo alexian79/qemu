@@ -57,6 +57,10 @@ config USB_DWC2
     bool
     select USB
 
+config STM32N6_UDC
+    bool
+    select USB
+
 config USB_HUB
     bool
     default y
