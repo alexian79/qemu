@@ -98,6 +98,8 @@ config STM32N6
     select STM32N6_USART
     select STM32N6_GPIO
     select STM32N6_DMA
+    select STM32N6_XSPI
+    select STM32N6_CSI
 
 config MUSCA
     bool

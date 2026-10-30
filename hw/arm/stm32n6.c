@@ -27,7 +27,9 @@
 #include "hw/core/irq.h"
 #include "hw/dma/stm32n6_dma.h"
 #include "hw/gpio/stm32n6_gpio.h"
+#include "hw/misc/stm32n6_csi.h"
 #include "hw/misc/unimp.h"
+#include "hw/misc/stm32n6_xspi.h"
 #include "hw/core/clock.h"
 #include "hw/core/qdev-clock.h"
 #include "hw/core/qdev-properties.h"
@@ -99,6 +101,9 @@ static const N6StubInfo n6_stubs[] = {
     { "syscfg", 0x46008000, 0x1000 },
     { "flash",  0x46023000, 0x1000 },
     { "ramcfg", 0x4602c000, 0x1000 },
+    { "dcmipp", 0x48002000, 0x1000 },
+    { "dcmi",   0x48028400, 0x1000 },
+    { "xspim",  0x4802b400, 0x400 },
 };
 
 static const struct GpioMap {
@@ -116,6 +121,19 @@ static const struct GpioMap {
 #define N6_HPDMA1_IRQ   68   /* channel n -> 68 + n */
 #define N6_GPDMA1_IRQ   84   /* channel n -> 84 + n */
 #define N6_DMA_CHANNELS 16
+
+#define N6_CSI_BASE     0x48006000
+#define N6_CSI_IRQ      47
+#define N6_XSPI_IRQ     170  /* xspi1..3 -> 170..172 */
+
+static const struct XspiMap {
+    hwaddr regs_base;  /* non-secure register block */
+    hwaddr mem_base;   /* memory-mapped aperture */
+} n6_xspis[3] = {
+    { 0x48025000, 0x90000000 },
+    { 0x4802a000, 0x70000000 },
+    { 0x4802d000, 0x80000000 },
+};
 
 /* Map the same MMIO region at the secure alias address too. */
 static void map_secure_alias(STM32N6MachineState *s, const char *name,
@@ -201,6 +219,56 @@ static DeviceState *create_dma(STM32N6MachineState *s, const char *name,
     return dev;
 }
 
+static void create_xspi(STM32N6MachineState *s, int idx, ram_addr_t size_mb)
+{
+    char name[32];
+    DeviceState *dev = qdev_new(TYPE_STM32N6_XSPI);
+    SysBusDevice *sbd;
+
+    snprintf(name, sizeof name, "stm32n6.xspi%d", idx + 1);
+    sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
+    sbd = SYS_BUS_DEVICE(dev);
+    sysbus_mmio_map(sbd, 0, n6_xspis[idx].regs_base);
+    map_secure_alias(s, name, sysbus_mmio_get_region(sbd, 0),
+                     n6_xspis[idx].regs_base);
+    qdev_connect_gpio_out_named(dev, "irq", 0,
+                                qdev_get_gpio_in(DEVICE(&s->armv7m),
+                                                 N6_XSPI_IRQ + idx));
+    if (size_mb) {
+        MemoryRegion *ram = g_new(MemoryRegion, 1);
+        char *rname = g_strdup_printf("%s-ram", name);
+
+        memory_region_init_ram(ram, NULL, rname, size_mb * MiB,
+                               &error_fatal);
+        memory_region_add_subregion(get_system_memory(),
+                                    n6_xspis[idx].mem_base, ram);
+        g_free(rname);
+    }
+}
+
+static void create_csi(STM32N6MachineState *s)
+{
+    DeviceState *dev = qdev_new(TYPE_STM32N6_CSI);
+    SysBusDevice *sbd;
+    Chardev *chr = serial_hd(1);
+
+    if (chr) {
+        qdev_prop_set_chr(dev, "chr", chr);
+    }
+    sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
+    sbd = SYS_BUS_DEVICE(dev);
+    sysbus_mmio_map(sbd, 0, N6_CSI_BASE);
+    map_secure_alias(s, "stm32n6.csi", sysbus_mmio_get_region(sbd, 0),
+                     N6_CSI_BASE);
+    qdev_connect_gpio_out_named(dev, "irq", 0,
+                                qdev_get_gpio_in(DEVICE(&s->armv7m),
+                                                 N6_CSI_IRQ));
+    if (!chr) {
+        error_report("stm32n6: CSI has no backend; use -serial chardev:<id>"
+                     " as the second serial for camera stream input");
+    }
+}
+
 static void stm32n6_machine_init(MachineState *machine)
 {
     STM32N6MachineState *s = STM32N6_MACHINE(machine);
@@ -276,6 +344,16 @@ static void stm32n6_machine_init(MachineState *machine)
     create_dma(s, "stm32n6.hpdma1", N6_HPDMA1_BASE, N6_HPDMA1_IRQ);
     create_dma(s, "stm32n6.gpdma1", N6_GPDMA1_BASE, N6_GPDMA1_IRQ);
 
+    for (int i = 0; i < 3; i++) {
+        ram_addr_t mb = s->xspi_size[i];
+
+        if (mb == 0 && i == 0) {
+            mb = 64;   /* the DK ships an Octal-RAM PSRAM on XSPI1 */
+        }
+        create_xspi(s, i, mb);
+    }
+    create_csi(s);
+
     if (machine->kernel_filename) {
         armv7m_load_kernel(s->armv7m.cpu, machine->kernel_filename,
                            0x10000000ULL, 256 * KiB);
@@ -312,6 +390,18 @@ static void stm32n6_machine_class_init(ObjectClass *oc, const void *data)
     object_class_property_add_str(oc, "gpio-input-file",
                                   stm32n6_get_gpio_input_file,
                                   stm32n6_set_gpio_input_file);
+    object_class_property_add_uint32_ptr(oc, "xspi1-size",
+                                         offsetof(STM32N6MachineState,
+                                                  xspi_size[0]),
+                                         OBJ_PROP_FLAG_READWRITE);
+    object_class_property_add_uint32_ptr(oc, "xspi2-size",
+                                         offsetof(STM32N6MachineState,
+                                                  xspi_size[1]),
+                                         OBJ_PROP_FLAG_READWRITE);
+    object_class_property_add_uint32_ptr(oc, "xspi3-size",
+                                         offsetof(STM32N6MachineState,
+                                                  xspi_size[2]),
+                                         OBJ_PROP_FLAG_READWRITE);
 }
 
 static const TypeInfo stm32n6_machine_types[] = {

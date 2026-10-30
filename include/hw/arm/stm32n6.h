@@ -19,7 +19,7 @@ OBJECT_DECLARE_SIMPLE_TYPE(STM32N6MachineState, STM32N6_MACHINE)
 
 #define NUM_N6_GPIOS 8
 #define NUM_N6_UARTS 11
-#define NUM_N6_NVIC_IRQS 170
+#define NUM_N6_NVIC_IRQS 195
 
 struct STM32N6MachineState {
     MachineState parent;
@@ -27,6 +27,7 @@ struct STM32N6MachineState {
     ARMv7MState armv7m;
     DeviceState *gpio[NUM_N6_GPIOS];
     char *gpio_input_file;
+    uint32_t xspi_size[3];
 };
 
 #endif /* HW_ARM_STM32N6_H */
