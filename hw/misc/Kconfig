@@ -309,3 +309,12 @@ config STM32N6_XSPI
 
 config STM32N6_CSI
     bool
+
+config STM32N6_RCC
+    bool
+
+config STM32N6_USB
+    bool
+
+config STM32N6_USBPHYC
+    bool
