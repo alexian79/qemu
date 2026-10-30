@@ -256,7 +256,7 @@ static void dwc2_handle_packet(DWC2State *s, uint32_t devadr, USBDevice *dev,
         return;
     }
 
-    if (eptype == USB_ENDPOINT_XFER_CONTROL && pid == TSIZ_SC_MC_PID_SETUP) {
+    if (pid == TSIZ_SC_MC_PID_SETUP) {
         pid = USB_TOKEN_SETUP;
     } else {
         pid = epdir ? USB_TOKEN_IN : USB_TOKEN_OUT;
@@ -360,12 +360,14 @@ babble:
             (eptype == USB_ENDPOINT_XFER_CONTROL ||
              eptype == USB_ENDPOINT_XFER_BULK)) {
             /*
-             * for ctrl/bulk, automatically retry on NAK,
-             * but send the interrupt anyway
+             * Real cores keep CHENA set and re-issue the token on a later
+             * (micro)frame; the guest then re-polls the channel.  We have no
+             * automatic re-issue, so report the NAK and halt the channel the
+             * same way real DWC2 silicon does when CHHLTD is unmasked: the
+             * driver sees NAK|CHHLTD, clears it and re-arms the channel.
              */
-            intr &= ~HCINTMSK_RESERVED14_31;
-            s->hreg1[index + 2] |= intr;
-            do_intr = true;
+            intr |= HCINTMSK_CHHLTD;
+            done = true;
         } else {
             intr |= HCINTMSK_CHHLTD;
             done = true;
@@ -506,8 +508,12 @@ static void dwc2_async_packet_complete(USBPort *port, USBPacket *packet)
 
     assert(port->index == 0);
     p = container_of(packet, DWC2Packet, packet);
-    dev = dwc2_find_device(s, p->devadr);
-    ep = usb_ep_get(dev, p->pid, p->epnum);
+    /* The device must be the one this transaction was routed to: a
+     * SET_ADDRESS adopts its new address while the status stage is still
+     * in flight, so looking the device up by p->devadr here can miss it.
+     * The packet's own endpoint remembers where it came from. */
+    ep = packet->ep;
+    dev = ep->dev;
     trace_usb_dwc2_async_packet_complete(port, packet, p->index >> 3, dev,
                                          p->epnum, dirs[p->epdir], p->len);
     assert(p->async == DWC2_ASYNC_INFLIGHT);
@@ -614,7 +620,7 @@ static void dwc2_enable_chan(DWC2State *s,  uint32_t index)
     USBEndpoint *ep;
     uint32_t hcchar;
     uint32_t hctsiz;
-    uint32_t devadr, epnum, epdir, eptype, pid, len;
+    uint32_t devadr, epnum, epdir, pid, len;
     DWC2Packet *p;
 
     assert((index >> 3) < DWC2_NB_CHAN);
@@ -624,7 +630,6 @@ static void dwc2_enable_chan(DWC2State *s,  uint32_t index)
     devadr = get_field(hcchar, HCCHAR_DEVADDR);
     epnum = get_field(hcchar, HCCHAR_EPNUM);
     epdir = get_bit(hcchar, HCCHAR_EPDIR);
-    eptype = get_field(hcchar, HCCHAR_EPTYPE);
     pid = get_field(hctsiz, TSIZ_SC_MC_PID);
     len = get_field(hctsiz, TSIZ_XFERSIZE);
 
@@ -635,7 +640,7 @@ static void dwc2_enable_chan(DWC2State *s,  uint32_t index)
         return;
     }
 
-    if (eptype == USB_ENDPOINT_XFER_CONTROL && pid == TSIZ_SC_MC_PID_SETUP) {
+    if (pid == TSIZ_SC_MC_PID_SETUP) {
         pid = USB_TOKEN_SETUP;
     } else {
         pid = epdir ? USB_TOKEN_IN : USB_TOKEN_OUT;
