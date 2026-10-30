@@ -19,6 +19,9 @@ config SIFIVE_GPIO
 config STM32L4X5_GPIO
     bool
 
+config STM32N6_GPIO
+    bool
+
 config PCA9552
     bool
     depends on I2C
