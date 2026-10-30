@@ -28,6 +28,7 @@
 #include "hw/dma/stm32n6_dma.h"
 #include "hw/gpio/stm32n6_gpio.h"
 #include "hw/misc/stm32n6_csi.h"
+#include "hw/misc/stm32n6_pwr.h"
 #include "hw/misc/stm32n6_rcc.h"
 #include "hw/misc/stm32n6_usb.h"
 #include "hw/misc/unimp.h"
@@ -97,7 +98,6 @@ typedef struct N6StubInfo {
 } N6StubInfo;
 
 static const N6StubInfo n6_stubs[] = {
-    { "pwr",    0x46024800, 0x800 },
     { "exti",   0x46025000, 0x1000 },
     { "syscfg", 0x46008000, 0x1000 },
     { "flash",  0x46023000, 0x1000 },
@@ -125,6 +125,8 @@ static const struct GpioMap {
 
 #define N6_RCC_BASE     0x46028000
 #define N6_RCC_IRQ      14   /* RCC_S_IRQn (secure world) */
+
+#define N6_PWR_BASE     0x46024800
 #define N6_USB1_BASE    0x48040000
 #define N6_USB2_BASE    0x48080000
 #define N6_USB1_IRQ     177
@@ -279,6 +281,18 @@ static void create_csi(STM32N6MachineState *s)
     }
 }
 
+static void create_pwr(STM32N6MachineState *s)
+{
+    DeviceState *dev = qdev_new(TYPE_STM32N6_PWR);
+    SysBusDevice *sbd;
+
+    sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
+    sbd = SYS_BUS_DEVICE(dev);
+    sysbus_mmio_map(sbd, 0, N6_PWR_BASE);
+    map_secure_alias(s, "stm32n6.pwr", sysbus_mmio_get_region(sbd, 0),
+                     N6_PWR_BASE);
+}
+
 static void create_rcc(STM32N6MachineState *s)
 {
     DeviceState *dev = qdev_new(TYPE_STM32N6_RCC);
@@ -405,6 +419,7 @@ static void stm32n6_machine_init(MachineState *machine)
         create_xspi(s, i, mb);
     }
     create_csi(s);
+    create_pwr(s);
     create_rcc(s);
     create_usb(s, "stm32n6.usb1", N6_USB1_BASE, N6_USB1_IRQ);
     create_usb(s, "stm32n6.usb2", N6_USB2_BASE, N6_USB2_IRQ);

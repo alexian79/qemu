@@ -310,6 +310,9 @@ config STM32N6_XSPI
 config STM32N6_CSI
     bool
 
+config STM32N6_PWR
+    bool
+
 config STM32N6_RCC
     bool
 

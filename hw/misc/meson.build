@@ -185,5 +185,6 @@ system_ss.add(when: 'CONFIG_QCOM_QDSP6SS_CLK', if_true: files('qcom-qdsp6ss-clk.
 
 system_ss.add(when: 'CONFIG_STM32N6_XSPI', if_true: files('stm32n6_xspi.c'))
 system_ss.add(when: 'CONFIG_STM32N6_CSI', if_true: files('stm32n6_csi.c'))
+system_ss.add(when: 'CONFIG_STM32N6_PWR', if_true: files('stm32n6_pwr.c'))
 system_ss.add(when: 'CONFIG_STM32N6_RCC', if_true: files('stm32n6_rcc.c'))
 system_ss.add(when: 'CONFIG_STM32N6_USB', if_true: files('stm32n6_usb.c'))

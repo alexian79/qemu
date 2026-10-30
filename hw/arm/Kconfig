@@ -100,6 +100,7 @@ config STM32N6
     select STM32N6_DMA
     select STM32N6_XSPI
     select STM32N6_CSI
+    select STM32N6_PWR
     select STM32N6_RCC
     select STM32N6_USB
     select STM32N6_USBPHYC
