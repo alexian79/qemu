@@ -303,3 +303,9 @@ source macio/Kconfig
 
 config QCOM_QDSP6SS_CLK
     bool
+
+config STM32N6_XSPI
+    bool
+
+config STM32N6_CSI
+    bool

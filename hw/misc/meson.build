@@ -182,3 +182,6 @@ system_ss.add(when: 'CONFIG_AXIADO_CLK', if_true: files('axiado_clk.c'))
 
 # Qualcomm Hexagon DSP subsystems
 system_ss.add(when: 'CONFIG_QCOM_QDSP6SS_CLK', if_true: files('qcom-qdsp6ss-clk.c'))
+
+system_ss.add(when: 'CONFIG_STM32N6_XSPI', if_true: files('stm32n6_xspi.c'))
+system_ss.add(when: 'CONFIG_STM32N6_CSI', if_true: files('stm32n6_csi.c'))
