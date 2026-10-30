@@ -1,0 +1,32 @@
+/*
+ * STM32N6 machine family
+ *
+ * Minimal-but-correct memory map for ST STM32N6 (Cortex-M55) parts as
+ * declared in CMSIS device header stm32n657xx.h and RM0486.
+ *
+ * See the COPYING file in the top-level directory.
+ */
+
+#ifndef HW_ARM_STM32N6_H
+#define HW_ARM_STM32N6_H
+
+#include "hw/arm/armv7m.h"
+#include "hw/core/boards.h"
+#include "hw/core/qdev-properties.h"
+
+#define TYPE_STM32N6_MACHINE MACHINE_TYPE_NAME("stm32n6570-dk")
+OBJECT_DECLARE_SIMPLE_TYPE(STM32N6MachineState, STM32N6_MACHINE)
+
+#define NUM_N6_GPIOS 8
+#define NUM_N6_UARTS 11
+#define NUM_N6_NVIC_IRQS 170
+
+struct STM32N6MachineState {
+    MachineState parent;
+
+    ARMv7MState armv7m;
+    DeviceState *gpio[NUM_N6_GPIOS];
+    char *gpio_input_file;
+};
+
+#endif /* HW_ARM_STM32N6_H */

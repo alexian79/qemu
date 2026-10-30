@@ -1,0 +1,328 @@
+/*
+ * STM32N6570-DK discovery board machine (ST STM32N6, Cortex-M55).
+ *
+ * Memory map per RM0486 / CMSIS stm32n657xx.h. Secure address aliases
+ * (base + 0x10000000) and non-secure aliases map the same objects;
+ * security attribution is not modeled. Boot ROM is not modeled: the
+ * core boots from ITCM (secure vector table at 0x10000000), so -kernel
+ * images should link their vector table there (the ITCM is also
+ * aliased at 0x00000000 for the non-secure view).
+ *
+ * Modeled devices: USARTs (console on USART1), GPIO ports A-H,
+ * HPDMA1/GPDMA1. Other peripherals respond as unimplemented devices.
+ *
+ * Machine property:
+ *   gpio-input-file="path"  lines "PORT PIN VALUE" (e.g. "A 3 1")
+ *   drive the corresponding GPIO input lines at machine start.
+ *
+ * See the COPYING file in the top-level directory.
+ */
+
+#include "qemu/osdep.h"
+#include "qemu/error-report.h"
+#include "qapi/error.h"
+#include "hw/arm/armv7m.h"
+#include "hw/arm/stm32n6.h"
+#include "hw/char/stm32n6_usart.h"
+#include "hw/core/irq.h"
+#include "hw/dma/stm32n6_dma.h"
+#include "hw/gpio/stm32n6_gpio.h"
+#include "hw/misc/unimp.h"
+#include "hw/core/clock.h"
+#include "hw/core/qdev-clock.h"
+#include "hw/core/qdev-properties.h"
+#include "hw/core/sysbus.h"
+#include "migration/vmstate.h"
+#include "qemu/units.h"
+#include "system/address-spaces.h"
+#include "system/system.h"
+#include "hw/arm/boot.h"
+
+#define STM32N6_ALIAS_OFFSET 0x10000000
+#define N6_SYSCLK_HZ 1000000000
+
+typedef struct N6RAMInfo {
+    hwaddr base;       /* secure alias base */
+    ram_addr_t size;
+    bool alias_zero;   /* also map at 0x00000000 (ITCM non-secure view) */
+    const char *name;
+} N6RAMInfo;
+
+static const N6RAMInfo n6_rams[] = {
+    { 0x10000000, 256 * KiB, true,  "stm32n6.itcm" },
+    { 0x30000000, 256 * KiB, false, "stm32n6.dtcmm" },
+    { 0x34000000, 400 * KiB, false, "stm32n6.flexram" },
+    { 0x34064000, 624 * KiB, false, "stm32n6.axisram1" },
+    { 0x34100000, 1 * MiB,   false, "stm32n6.axisram2" },
+    { 0x34200000, 448 * KiB, false, "stm32n6.axisram3" },
+    { 0x34270000, 448 * KiB, false, "stm32n6.axisram4" },
+    { 0x342e0000, 448 * KiB, false, "stm32n6.axisram5" },
+    { 0x34350000, 448 * KiB, false, "stm32n6.axisram6" },
+    { 0x343c0000, 256 * KiB, false, "stm32n6.axisram7-cacheaxi" },
+    { 0x34400000, 128 * KiB, false, "stm32n6.axisram8-vencram" },
+    { 0x38000000, 16 * KiB,  false, "stm32n6.ahbsram1" },
+    { 0x38004000, 16 * KiB,  false, "stm32n6.ahbsram2" },
+    { 0x3c000000, 8 * KiB,   false, "stm32n6.bkpsram" },
+};
+
+typedef struct N6USARTInfo {
+    const char *name;
+    hwaddr base;       /* non-secure */
+    int irq;
+    bool console;
+} N6USARTInfo;
+
+static const N6USARTInfo n6_usarts[] = {
+    { "usart1",   0x42001000, 159, true },
+    { "usart6",   0x42001400, 164, false },
+    { "uart9",    0x42001800, 167, false },
+    { "usart10",  0x42001c00, 168, false },
+    { "usart2",   0x40004400, 160, false },
+    { "usart3",   0x40004800, 161, false },
+    { "uart4",    0x40004c00, 162, false },
+    { "uart5",    0x40005000, 163, false },
+    { "uart7",    0x40007800, 165, false },
+    { "uart8",    0x40007c00, 166, false },
+    { "lpuart1",  0x46000c00, 169, false },
+};
+
+typedef struct N6StubInfo {
+    const char *name;
+    hwaddr base;       /* non-secure */
+    hwaddr size;
+} N6StubInfo;
+
+static const N6StubInfo n6_stubs[] = {
+    { "rcc",    0x46028000, 0x2000 },
+    { "pwr",    0x46024800, 0x800 },
+    { "exti",   0x46025000, 0x1000 },
+    { "syscfg", 0x46008000, 0x1000 },
+    { "flash",  0x46023000, 0x1000 },
+    { "ramcfg", 0x4602c000, 0x1000 },
+};
+
+static const struct GpioMap {
+    const char *name;
+    hwaddr base;
+} n6_gpios[NUM_N6_GPIOS] = {
+    { "gpioa", 0x46020000 }, { "gpiob", 0x46020400 },
+    { "gpioc", 0x46020800 }, { "gpiod", 0x46020c00 },
+    { "gpioe", 0x46021000 }, { "gpiof", 0x46021400 },
+    { "gpiog", 0x46021800 }, { "gpioh", 0x46021c00 },
+};
+
+#define N6_HPDMA1_BASE  0x48020000
+#define N6_GPDMA1_BASE  0x40021000
+#define N6_HPDMA1_IRQ   68   /* channel n -> 68 + n */
+#define N6_GPDMA1_IRQ   84   /* channel n -> 84 + n */
+#define N6_DMA_CHANNELS 16
+
+/* Map the same MMIO region at the secure alias address too. */
+static void map_secure_alias(STM32N6MachineState *s, const char *name,
+                             MemoryRegion *mr, hwaddr ns_base)
+{
+    MemoryRegion *alias = g_new(MemoryRegion, 1);
+
+    memory_region_init_alias(alias, OBJECT(s), name, mr, 0,
+                             memory_region_size(mr));
+    memory_region_add_subregion(get_system_memory(),
+                                ns_base + STM32N6_ALIAS_OFFSET, alias);
+}
+
+static void stm32n6_apply_gpio_inputs(STM32N6MachineState *s)
+{
+    char *contents = NULL;
+    gsize len;
+    char **lines;
+
+    if (!s->gpio_input_file) {
+        return;
+    }
+    if (!g_file_get_contents(s->gpio_input_file, &contents, &len, NULL)) {
+        error_report("stm32n6: cannot read gpio-input-file '%s'",
+                     s->gpio_input_file);
+        return;
+    }
+    lines = g_strsplit(contents, "\n", -1);
+    for (int i = 0; lines[i]; i++) {
+        char portch, pinchar, valchar;
+        int pin, val, port;
+
+        if (sscanf(lines[i], " %c %c %c", &portch, &pinchar, &valchar) != 3) {
+            continue;  /* blank/comment lines */
+        }
+        port = g_ascii_toupper(portch) - 'A';
+        pin = pinchar - '0';
+        val = valchar - '0';
+        if (port < 0 || port >= NUM_N6_GPIOS || pin < 0 || pin > 15 ||
+            (val != 0 && val != 1)) {
+            error_report("stm32n6: bad gpio-input line '%s'", lines[i]);
+            continue;
+        }
+        qemu_set_irq(qdev_get_gpio_in(s->gpio[port], pin), val);
+    }
+    g_strfreev(lines);
+    g_free(contents);
+}
+
+static DeviceState *create_usart(STM32N6MachineState *s,
+                                 const N6USARTInfo *u, qemu_irq nvic)
+{
+    DeviceState *dev = qdev_new(TYPE_STM32N6_USART);
+    SysBusDevice *sbd;
+
+    if (u->console && serial_hd(0)) {
+        qdev_prop_set_chr(dev, "chardev", serial_hd(0));
+    }
+    sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
+    sbd = SYS_BUS_DEVICE(dev);
+    sysbus_mmio_map(sbd, 0, u->base);
+    map_secure_alias(s, u->name, sysbus_mmio_get_region(sbd, 0), u->base);
+    qdev_connect_gpio_out_named(dev, "irq", 0, nvic);
+    return dev;
+}
+
+static DeviceState *create_dma(STM32N6MachineState *s, const char *name,
+                               hwaddr base, int irq0)
+{
+    DeviceState *dev = qdev_new(TYPE_STM32N6_DMA);
+    SysBusDevice *sbd;
+
+    qdev_prop_set_uint8(dev, "num-channels", N6_DMA_CHANNELS);
+    sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
+    sbd = SYS_BUS_DEVICE(dev);
+    sysbus_mmio_map(sbd, 0, base);
+    map_secure_alias(s, name, sysbus_mmio_get_region(sbd, 0), base);
+    for (int i = 0; i < N6_DMA_CHANNELS; i++) {
+        qdev_connect_gpio_out_named(dev, "irq", i,
+                                    qdev_get_gpio_in(DEVICE(&s->armv7m),
+                                                     irq0 + i));
+    }
+    return dev;
+}
+
+static void stm32n6_machine_init(MachineState *machine)
+{
+    STM32N6MachineState *s = STM32N6_MACHINE(machine);
+    DeviceState *armv7mdev;
+    MemoryRegion *system_memory = get_system_memory();
+    Clock *sysclk;
+
+    object_initialize_child(OBJECT(machine), "armv7m", &s->armv7m,
+                            TYPE_ARMV7M);
+    qdev_prop_set_uint32(DEVICE(&s->armv7m), "num-irq",
+                         NUM_N6_NVIC_IRQS + 1);
+    qdev_prop_set_string(DEVICE(&s->armv7m), "cpu-type",
+                         ARM_CPU_TYPE_NAME("cortex-m55"));
+    qdev_prop_set_uint32(DEVICE(&s->armv7m), "init-svtor", 0x10000000);
+    armv7mdev = DEVICE(&s->armv7m);
+    object_property_set_link(OBJECT(&s->armv7m), "memory",
+                             OBJECT(system_memory), &error_abort);
+
+    /* Clock: fixed 1 GHz HSE-equivalent; no CC modeled. */
+    sysclk = clock_new(OBJECT(machine), "SYSCLK");
+    clock_set_hz(sysclk, N6_SYSCLK_HZ);
+    qdev_connect_clock_in(armv7mdev, "cpuclk", sysclk);
+    qdev_connect_clock_in(armv7mdev, "refclk", sysclk);
+    sysbus_realize(SYS_BUS_DEVICE(&s->armv7m), &error_fatal);
+
+    for (int i = 0; i < ARRAY_SIZE(n6_rams); i++) {
+        const N6RAMInfo *ri = &n6_rams[i];
+        MemoryRegion *mr = g_new(MemoryRegion, 1);
+
+        memory_region_init_ram(mr, NULL, ri->name, ri->size,
+                               &error_fatal);
+        /* real region at the non-secure base */
+        memory_region_add_subregion(system_memory,
+                                    ri->base - STM32N6_ALIAS_OFFSET, mr);
+        /* secure alias */
+        {
+            MemoryRegion *sa = g_new(MemoryRegion, 1);
+            char *aname = g_strdup_printf("%s-s", ri->name);
+
+            memory_region_init_alias(sa, OBJECT(s), aname, mr, 0, ri->size);
+            memory_region_add_subregion(system_memory, ri->base, sa);
+            g_free(aname);
+        }
+    }
+
+    for (int i = 0; i < ARRAY_SIZE(n6_stubs); i++) {
+        const N6StubInfo *st = &n6_stubs[i];
+        char *sname = g_strdup_printf("stm32n6.%s-s", st->name);
+
+        create_unimplemented_device(st->name, st->base, st->size);
+        create_unimplemented_device(sname, st->base + STM32N6_ALIAS_OFFSET,
+                                    st->size);
+        g_free(sname);
+    }
+
+    for (int i = 0; i < ARRAY_SIZE(n6_usarts); i++) {
+        create_usart(s, &n6_usarts[i],
+                     qdev_get_gpio_in(armv7mdev, n6_usarts[i].irq));
+    }
+
+    for (int i = 0; i < NUM_N6_GPIOS; i++) {
+        DeviceState *dev = qdev_new(TYPE_STM32N6_GPIO);
+        SysBusDevice *sbd;
+
+        sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
+        sbd = SYS_BUS_DEVICE(dev);
+        sysbus_mmio_map(sbd, 0, n6_gpios[i].base);
+        map_secure_alias(s, n6_gpios[i].name, sysbus_mmio_get_region(sbd, 0),
+                         n6_gpios[i].base);
+        s->gpio[i] = dev;
+    }
+
+    create_dma(s, "stm32n6.hpdma1", N6_HPDMA1_BASE, N6_HPDMA1_IRQ);
+    create_dma(s, "stm32n6.gpdma1", N6_GPDMA1_BASE, N6_GPDMA1_IRQ);
+
+    if (machine->kernel_filename) {
+        armv7m_load_kernel(s->armv7m.cpu, machine->kernel_filename,
+                           0x10000000ULL, 256 * KiB);
+    }
+
+    stm32n6_apply_gpio_inputs(s);
+}
+
+static char *stm32n6_get_gpio_input_file(Object *obj, Error **errp)
+{
+    STM32N6MachineState *s = STM32N6_MACHINE(obj);
+
+    return g_strdup(s->gpio_input_file);
+}
+
+static void stm32n6_set_gpio_input_file(Object *obj, const char *value,
+                                        Error **errp)
+{
+    STM32N6MachineState *s = STM32N6_MACHINE(obj);
+
+    g_free(s->gpio_input_file);
+    s->gpio_input_file = g_strdup(value);
+}
+
+static void stm32n6_machine_class_init(ObjectClass *oc, const void *data)
+{
+    MachineClass *mc = MACHINE_CLASS(oc);
+
+    mc->desc = "ST STM32N6 (Cortex-M55)";
+    mc->init = stm32n6_machine_init;
+    mc->default_cpu_type = ARM_CPU_TYPE_NAME("cortex-m55");
+    mc->max_cpus = 1;
+    mc->default_ram_size = 0;
+    object_class_property_add_str(oc, "gpio-input-file",
+                                  stm32n6_get_gpio_input_file,
+                                  stm32n6_set_gpio_input_file);
+}
+
+static const TypeInfo stm32n6_machine_types[] = {
+    {
+        .name          = TYPE_STM32N6_MACHINE,
+        .parent        = TYPE_MACHINE,
+        .instance_size = sizeof(STM32N6MachineState),
+        .class_init    = stm32n6_machine_class_init,
+    },
+};
+
+DEFINE_TYPES(stm32n6_machine_types)
+
+

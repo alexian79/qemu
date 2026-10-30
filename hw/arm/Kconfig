@@ -90,6 +90,15 @@ config MPS3R
     default y
     depends on TCG && ARM
 
+config STM32N6
+    bool
+    default y
+    depends on TCG && ARM
+    select ARM_V7M
+    select STM32N6_USART
+    select STM32N6_GPIO
+    select STM32N6_DMA
+
 config MUSCA
     bool
     default y
