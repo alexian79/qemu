@@ -316,6 +316,9 @@ config STM32N6_PWR
 config PWM_MOTOR
     bool
 
+config SHEET_TRANSPORT
+    bool
+
 config STM32N6_RCC
     bool
 

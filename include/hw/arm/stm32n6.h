@@ -53,6 +53,21 @@ struct STM32N6MachineState {
     char *motor_panel;
 
     /*
+     * transport="TIM2:1;TIM5:1;D0;D1;D2;D3;D4;D5;D6;D7" attaches a
+     * sheet-transport plant: PWM channels for the two drive domains,
+     * direction/enable GPIO pins per domain, and four GPIO input pins
+     * for the progress sensors (all GPIO parts optional).
+     */
+    char *transport_route;
+
+    /*
+     * sheet-panel=":5758" attaches the sheet-transport panel chardev
+     * (same sugar as motor-panel; use a websocket:... spec for the
+     * HTML front end).
+     */
+    char *sheet_panel;
+
+    /*
      * ADC1 and ADC2 instances (created unconditionally at machine
      * init); the motor current-sense line feeds channel 0 of both.
      */

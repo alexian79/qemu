@@ -46,6 +46,7 @@
 #include "hw/misc/stm32n6_csi.h"
 #include "hw/misc/stm32n6_pwr.h"
 #include "hw/misc/pwm_motor.h"
+#include "hw/misc/sheet-transport.h"
 #include "hw/misc/stm32n6_rcc.h"
 #include "hw/usb/hcd-dwc2.h"
 #include "hw/usb/stm32n6_udc.h"
@@ -529,6 +530,152 @@ static void stm32n6_connect_motor(STM32N6MachineState *s,
     g_free(m->en);
 }
 
+/*
+ * transport="TIM2:1;TIM5:1;D0;D1;D2;D3;D4;D5;D6;D7" attaches a
+ * sheet-transport plant: PWM channel per drive domain, dir/en GPIO
+ * pins per domain, and four GPIO pins reading the progress sensors.
+ * GPIO parts may be omitted for a panel-only bring-up.
+ */
+typedef struct N6TransportSpec {
+    int pwmt[2];
+    int pwmch[2];
+    char *pins[8];   /* dir0 dir1 en0 en1 sensor0..3 */
+} N6TransportSpec;
+
+static bool stm32n6_transport_parse(STM32N6MachineState *s,
+                                    N6TransportSpec *t)
+{
+    g_auto(GStrv) parts = NULL;
+
+    memset(t, 0, sizeof *t);
+    if (!s->transport_route) {
+        return false;
+    }
+    parts = g_strsplit(s->transport_route, ";", -1);
+    int nparts = 0;
+    while (parts[nparts]) {
+        nparts++;
+    }
+    if (nparts < 2) {
+        error_report("stm32n6: transport '%s': need "
+                     "'<tim>:<ch>;<tim>:<ch>[;dir0;dir1;en0;en1;sen0..3]'",
+                     s->transport_route);
+        return false;
+    }
+    for (int i = 0; i < 2; i++) {
+        int t_idx, ch;
+        char nm[8];
+
+        if (sscanf(parts[i], " TIM%d:%d", &t_idx, &ch) != 2) {
+            error_report("stm32n6: transport '%s': bad PWM '%s'",
+                         s->transport_route, parts[i]);
+            return false;
+        }
+        snprintf(nm, sizeof nm, "tim%d", t_idx);
+        t_idx = -1;
+        for (int k = 0; k < ARRAY_SIZE(n6_tims); k++) {
+            if (!strcmp(n6_tims[k].name, nm)) {
+                t_idx = k;
+                break;
+            }
+        }
+        if (t_idx < 0 || ch < 1 || ch > n6_tims[t_idx].channels) {
+            error_report("stm32n6: transport '%s': unknown timer or "
+                         "channel", s->transport_route);
+            return false;
+        }
+        t->pwmt[i] = t_idx;
+        t->pwmch[i] = ch;
+    }
+    for (int i = 0; i < 8 && nparts > 2 + i; i++) {
+        t->pins[i] = g_strdup(parts[2 + i]);
+    }
+    return true;
+}
+
+static void stm32n6_transport_gpio_in(STM32N6MachineState *s,
+                                      DeviceState *dev, const char *name,
+                                      int idx, const char *spec)
+{
+    char portch;
+    int pin;
+
+    if (!spec) {
+        return;
+    }
+    if (sscanf(spec, " %c%d", &portch, &pin) == 2) {
+        int port = g_ascii_toupper(portch) - 'A';
+
+        if (port >= 0 && port < NUM_N6_GPIOS && pin >= 0 && pin <= 15) {
+            qdev_connect_gpio_out(s->gpio[port], pin,
+                                  qdev_get_gpio_in_named(dev, name, idx));
+            return;
+        }
+    }
+    error_report("stm32n6: transport %s%d '%s' invalid", name, idx, spec);
+}
+
+static void stm32n6_connect_transport(STM32N6MachineState *s,
+                                      DeviceState **tim_dev,
+                                      N6TransportSpec *t)
+{
+    DeviceState *tr = qdev_new(TYPE_SHEET_TRANSPORT);
+
+    if (s->sheet_panel) {
+        g_autofree char *spec = NULL;
+        const char *cp = s->sheet_panel;
+        Chardev *chr;
+
+        if (*cp == ':') {
+            /* ":PORT" sugar: TCP server on loopback, no client wait */
+            spec = g_strdup_printf("tcp:127.0.0.1%s,server=on,wait=off",
+                                   cp);
+            cp = spec;
+        } else if (g_str_has_prefix(cp, "websocket:")) {
+            /* websocket:HOST:PORT gets server mode + no client wait */
+            spec = g_strdup_printf("%s,server=on,wait=off", cp);
+            cp = spec;
+        }
+        chr = qemu_chr_new("sheet-panel", cp, NULL);
+        if (!chr) {
+            error_report("stm32n6: bad sheet-panel '%s'", s->sheet_panel);
+        } else {
+            qdev_prop_set_chr(tr, "chardev", chr);
+        }
+    }
+    qdev_realize_and_unref(tr, NULL, &error_fatal);
+    for (int i = 0; i < 2; i++) {
+        qdev_connect_gpio_out_named(tim_dev[t->pwmt[i]], "ch",
+                                    t->pwmch[i] - 1,
+                                    qdev_get_gpio_in_named(tr, "pwm", i));
+        stm32n6_transport_gpio_in(s, tr, "dir", i, t->pins[i]);
+        stm32n6_transport_gpio_in(s, tr, "en", i, t->pins[2 + i]);
+    }
+    for (int i = 0; i < 4; i++) {
+        char portch;
+        int pin;
+
+        if (!t->pins[4 + i]) {
+            continue;
+        }
+        if (sscanf(t->pins[4 + i], " %c%d", &portch, &pin) == 2) {
+            int port = g_ascii_toupper(portch) - 'A';
+
+            if (port >= 0 && port < NUM_N6_GPIOS &&
+                pin >= 0 && pin <= 15) {
+                qdev_connect_gpio_out_named(tr, "sense", i,
+                    qdev_get_gpio_in(s->gpio[port], pin));
+                continue;
+            }
+        }
+        error_report("stm32n6: transport sensor '%s' invalid",
+                     t->pins[4 + i]);
+    }
+    for (int i = 0; i < 8; i++) {
+        g_free(t->pins[i]);
+    }
+}
+
 static DeviceState *create_usart(STM32N6MachineState *s,
                                  const N6USARTInfo *u, qemu_irq nvic)
 {
@@ -849,13 +996,22 @@ static void stm32n6_machine_init(MachineState *machine)
     create_adcs(s);
     {
         N6MotorSpec motor;
+        N6TransportSpec trans;
         bool have_motor = stm32n6_motor_parse(s, &motor);
+        bool have_trans = stm32n6_transport_parse(s, &trans);
         DeviceState *tim_dev[ARRAY_SIZE(n6_tims)];
 
         for (int i = 0; i < ARRAY_SIZE(n6_tims); i++) {
             uint32_t live = (have_motor && i == motor.pwmt) ?
                             BIT(motor.pwmch - 1) : 0;
 
+            if (have_trans) {
+                for (int d = 0; d < 2; d++) {
+                    if (i == trans.pwmt[d]) {
+                        live |= BIT(trans.pwmch[d] - 1);
+                    }
+                }
+            }
             tim_dev[i] = create_tim(s, &n6_tims[i], live);
         }
         for (int i = 0; i < ARRAY_SIZE(n6_lptims); i++) {
@@ -865,6 +1021,9 @@ static void stm32n6_machine_init(MachineState *machine)
         stm32n6_route_pwm(s, tim_dev);
         if (have_motor) {
             stm32n6_connect_motor(s, tim_dev, &motor);
+        }
+        if (have_trans) {
+            stm32n6_connect_transport(s, tim_dev, &trans);
         }
     }
     {
@@ -964,6 +1123,38 @@ static void stm32n6_set_motor_panel(Object *obj, const char *value,
     s->motor_panel = g_strdup(value);
 }
 
+static char *stm32n6_get_transport_route(Object *obj, Error **errp)
+{
+    STM32N6MachineState *s = STM32N6_MACHINE(obj);
+
+    return g_strdup(s->transport_route);
+}
+
+static void stm32n6_set_transport_route(Object *obj, const char *value,
+                                        Error **errp)
+{
+    STM32N6MachineState *s = STM32N6_MACHINE(obj);
+
+    g_free(s->transport_route);
+    s->transport_route = g_strdup(value);
+}
+
+static char *stm32n6_get_sheet_panel(Object *obj, Error **errp)
+{
+    STM32N6MachineState *s = STM32N6_MACHINE(obj);
+
+    return g_strdup(s->sheet_panel);
+}
+
+static void stm32n6_set_sheet_panel(Object *obj, const char *value,
+                                    Error **errp)
+{
+    STM32N6MachineState *s = STM32N6_MACHINE(obj);
+
+    g_free(s->sheet_panel);
+    s->sheet_panel = g_strdup(value);
+}
+
 static void stm32n6_machine_class_init(ObjectClass *oc, const void *data)
 {
     MachineClass *mc = MACHINE_CLASS(oc);
@@ -982,6 +1173,12 @@ static void stm32n6_machine_class_init(ObjectClass *oc, const void *data)
     object_class_property_add_str(oc, "pwm",
                                   stm32n6_get_pwm_route,
                                   stm32n6_set_pwm_route);
+    object_class_property_add_str(oc, "transport",
+                                  stm32n6_get_transport_route,
+                                  stm32n6_set_transport_route);
+    object_class_property_add_str(oc, "sheet-panel",
+                                  stm32n6_get_sheet_panel,
+                                  stm32n6_set_sheet_panel);
     object_class_property_add_str(oc, "motor",
                                   stm32n6_get_motor_route,
                                   stm32n6_set_motor_route);

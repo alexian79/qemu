@@ -189,3 +189,5 @@ system_ss.add(when: 'CONFIG_STM32N6_PWR', if_true: files('stm32n6_pwr.c'))
 system_ss.add(when: 'CONFIG_STM32N6_RCC', if_true: files('stm32n6_rcc.c'))
 system_ss.add(when: 'CONFIG_STM32N6_USBPHYC', if_true: files('stm32n6_usb.c'))
 system_ss.add(when: 'CONFIG_PWM_MOTOR', if_true: files('pwm_motor.c'))
+system_ss.add(when: 'CONFIG_SHEET_TRANSPORT', if_true:
+              files('sheet_transport.c'))
