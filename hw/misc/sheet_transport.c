@@ -11,12 +11,16 @@
  * duty. The panel interlock (pen) ANDs with the guest enable.
  *
  * The sheet is a segment of sheet-len-mm millimetres tracked by its
- * front edge. While its span touches a live roller nip it is pulled
- * toward that nip's surface speed with a finite grip time constant
- * (the fastest contacted live nip wins), so a handoff between
- * domains shows up as a real slip transient. A feeder assist carries
- * the presented sheet from the input to the first nip. With no live
- * nip under it the sheet coasts against friction.
+ * front edge. Force balance per unit mass: every nip pinching the
+ * sheet drags it toward that nip's surface speed through a finite
+ * traction cap (traction-mm-s2); demand past the cap is slip. A
+ * stopped nip is a shorted motor: regen-like drag toward zero
+ * (tau-brake-us, brake-mm-s2) that also stiction-holds the media
+ * below hold-mm-s. A live nip and a stopped nip pinching at once
+ * decelerate the sheet while slip grows at both nips (jam), so the
+ * guest must hand domains off while both still grip. A feeder assist
+ * carries the presented sheet to the first nip; with no nip under it
+ * the sheet coasts against friction.
  *
  * Four through-beam progress sensors report a GPIO level per sensor:
  * active-high sensors read 1 while the sheet blocks the beam,
@@ -125,23 +129,30 @@ static bool st_roller_contact(const SheetTransportState *s, int roller)
            ST_ROLLER_S(s, roller) - ST_CONTACT_HALF < s->s;
 }
 
-/* fastest contacted live nip surface speed, or NaN when none */
-static double st_drive_target(const SheetTransportState *s)
+/* does any roller of this domain pinch the sheet? */
+static bool st_domain_contact(const SheetTransportState *s, int dom)
 {
-    double vt = NAN;
-
     for (int k = 0; k < SHEET_ROLLERS; k++) {
-        int dom = st_domain_of(k);
-
-        if (st_live(s, dom) && st_roller_contact(s, k)) {
-            double v = s->d[dom].w * s->roller_r_mm;
-
-            if (isnan(vt) || v > vt) {
-                vt = v;
-            }
+        if (st_domain_of(k) == dom && st_roller_contact(s, k)) {
+            return true;
         }
     }
-    return vt;
+    return false;
+}
+
+static double st_clamp(double x, double lim)
+{
+    return x > lim ? lim : (x < -lim ? -lim : x);
+}
+
+/*
+ * Surface speed a nip presents to the sheet: the motor surface while the
+ * domain is live, else zero -- a stopped PWM driver shorts the windings,
+ * so the roller acts as a speed-proportional brake the sheet must drag.
+ */
+static double st_nip_u(const SheetTransportState *s, int dom)
+{
+    return st_live(s, dom) ? s->d[dom].w * s->roller_r_mm : 0.0;
 }
 
 static void st_emit_sensors(SheetTransportState *s)
@@ -194,8 +205,22 @@ static void st_wake(SheetTransportState *s)
     }
 }
 
+/*
+ * Sheet force balance, per unit mass (mm/s^2). Every nip pinching the
+ * sheet drags it toward that nip's surface speed through a finite
+ * traction limit (grip force / mass): demand beyond the limit means the
+ * nip slips. A live nip pulls toward the motor surface; a stopped nip
+ * brakes toward zero with regen-like drag. When a live and a stopped nip
+ * pinch at once the sheet decelerates while slip grows at both nips --
+ * exactly the signature the jam detection reports. Stopped nips hold the
+ * media below a stiction speed.
+ */
 static void st_step(SheetTransportState *s, double dt)
 {
+    bool livec = false;
+    bool deadc = false;
+    double a = 0.0;
+
     for (int i = 0; i < 2; i++) {
         double tgt = st_w_target(s, i);
 
@@ -205,12 +230,30 @@ static void st_step(SheetTransportState *s, double dt)
     if (!s->present) {
         return;
     }
-    double vt = st_drive_target(s);
+    for (int i = 0; i < 2; i++) {
+        double f;
 
-    if (!isnan(vt)) {
-        s->v += (vt - s->v) * (1.0 - exp(-dt / (s->tau_grip_us / 1e6)));
+        if (!st_domain_contact(s, i)) {
+            continue;
+        }
+        if (st_live(s, i)) {
+            livec = true;
+            f = (st_nip_u(s, i) - s->v) / (s->tau_grip_us / 1e6);
+            a += st_clamp(f, (double) s->traction_mms2);
+        } else {
+            deadc = true;
+            f = -s->v / (s->tau_brake_us / 1e6);
+            a += st_clamp(f, (double) s->brake_mms2);
+        }
+    }
+    if (livec || deadc) {
+        s->v += a * dt;
+        if (!livec && fabs(s->v) < (double) s->hold_mm_s) {
+            s->v = 0.0;   /* stopped nips clamp the media: no creep */
+        }
     } else if (s->s < ST_ROLLER_S(s, 0) - ST_CONTACT_HALF) {
-        s->v += (s->feed_mm_s - s->v) * (1.0 - exp(-dt / ST_FEED_TAU));
+        /* feeder assist up to the first nip */
+        s->v += st_clamp((s->feed_mm_s - s->v) / ST_FEED_TAU, 4000.0) * dt;
     } else {
         s->v *= exp(-dt / (s->tau_coast_us / 1e6));
         if (fabs(s->v) < 2.0) {
@@ -309,16 +352,36 @@ static void st_send_cfg(SheetTransportState *s)
 static void st_send_tel(SheetTransportState *s)
 {
     int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
-    double vt = s->present ? st_drive_target(s) : NAN;
-    double slip = isnan(vt) ? 0.0 : fabs(vt - s->v);
+    bool cont[2];
+    double slip[2];
+    double smax = 0.0;
+    int livec = 0;
+    int deadc = 0;
     GString *g;
 
     st_duty_update(s, now);
+    for (int i = 0; i < 2; i++) {
+        cont[i] = s->present && st_domain_contact(s, i);
+        slip[i] = cont[i] ? st_nip_u(s, i) - s->v : 0.0;
+        if (cont[i]) {
+            if (fabs(slip[i]) > smax) {
+                smax = fabs(slip[i]);
+            }
+            if (st_live(s, i)) {
+                livec++;
+            } else {
+                deadc++;
+            }
+        }
+    }
     g = g_string_new("{\"type\":\"tel\"");
     g_string_append_printf(g, ",\"t\":%" PRId64, now - s->start_ns);
     g_string_append_printf(g, ",\"sheet\":{\"present\":%d,\"s\":%.1f,"
-                           "\"v\":%.1f,\"slip\":%.1f}",
-                           s->present ? 1 : 0, s->s, s->v, slip);
+                           "\"v\":%.1f,\"slip\":%.1f,\"jam\":%d,\"hold\":%d}",
+                           s->present ? 1 : 0, s->s, s->v, smax,
+                           livec && deadc && smax > 60.0 ? 1 : 0,
+                           s->present && !livec && deadc &&
+                           fabs(s->v) < (double) s->hold_mm_s ? 1 : 0);
     g_string_append(g, ",\"rollers\":[");
     for (int k = 0; k < SHEET_ROLLERS; k++) {
         g_string_append_printf(g, "%s{\"w\":%.2f,\"surface\":%.1f}",
@@ -333,10 +396,12 @@ static void st_send_tel(SheetTransportState *s)
         bool dir = d->manual ? (d->p_dir > 0) : d->dir_level;
 
         g_string_append_printf(g, "%s{\"en\":%d,\"dir\":%d,\"duty\":%.3f,"
-                               "\"rpm\":%.0f,\"w\":%.2f,\"surface\":%.1f}",
+                               "\"rpm\":%.0f,\"w\":%.2f,\"surface\":%.1f,"
+                               "\"contact\":%d,\"slip\":%.1f}",
                                i ? "," : "", live ? 1 : 0, dir ? 1 : -1,
                                duty, d->w * 60.0 / (2.0 * M_PI), d->w,
-                               d->w * s->roller_r_mm);
+                               d->w * s->roller_r_mm, cont[i] ? 1 : 0,
+                               slip[i]);
     }
     g_string_append(g, "],\"blocked\":[");
     for (int i = 0; i < SHEET_SENSORS; i++) {
@@ -360,7 +425,7 @@ static void st_panel_tick(void *opaque)
 
     st_send_tel(s);
     timer_mod(s->panel_timer,
-              qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + 100 * SCALE_MS);
+              qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + 20 * SCALE_MS);
 }
 
 static bool st_qbool(const QDict *q, const char *key, bool def)
@@ -481,7 +546,7 @@ static void st_chr_event(void *opaque, QEMUChrEvent event)
         st_send_cfg(s);
         st_send_tel(s);
         timer_mod(s->panel_timer,
-                  qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + 100 * SCALE_MS);
+                  qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + 20 * SCALE_MS);
         break;
     case CHR_EVENT_CLOSED:
         timer_del(s->panel_timer);
@@ -629,6 +694,13 @@ static const Property sheet_transport_properties[] = {
                        15000),
     DEFINE_PROP_UINT32("tau-coast-us", SheetTransportState, tau_coast_us,
                        120000),
+    DEFINE_PROP_UINT32("tau-brake-us", SheetTransportState, tau_brake_us,
+                       25000),
+    DEFINE_PROP_UINT32("traction-mm-s2", SheetTransportState, traction_mms2,
+                       12000),
+    DEFINE_PROP_UINT32("brake-mm-s2", SheetTransportState, brake_mms2,
+                       15000),
+    DEFINE_PROP_UINT32("hold-mm-s", SheetTransportState, hold_mm_s, 10),
     DEFINE_PROP_UINT32("omega-max-milli", SheetTransportState,
                        omega_max_milli, 100000),
     DEFINE_PROP_UINT32("feed-mm-s-milli", SheetTransportState,

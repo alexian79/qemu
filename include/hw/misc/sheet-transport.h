@@ -44,6 +44,10 @@ struct SheetTransportState {
     uint32_t tau_motor_us;
     uint32_t tau_grip_us;
     uint32_t tau_coast_us;
+    uint32_t tau_brake_us;      /* stopped-nip regen drag time const */
+    uint32_t traction_mms2;     /* live nip accel cap (grip force limit) */
+    uint32_t brake_mms2;        /* dead nip brake accel cap */
+    uint32_t hold_mm_s;         /* stiction: stopped nips hold below this */
     bool sensor_ah[SHEET_SENSORS];
 
     /* sheet */
@@ -63,7 +67,7 @@ struct SheetTransportState {
     CharFrontend chr;
     GString *rx;
     QEMUTimer *timer;       /* 1 ms physics heartbeat */
-    QEMUTimer *panel_timer; /* 100 ms telemetry */
+    QEMUTimer *panel_timer; /* 20 ms telemetry */
 
     qemu_irq sense[SHEET_SENSORS];
 };
