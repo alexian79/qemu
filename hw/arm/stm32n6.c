@@ -485,6 +485,24 @@ static void stm32n6_connect_motor(STM32N6MachineState *s,
 {
     DeviceState *motor = qdev_new(TYPE_PWM_MOTOR);
 
+    if (s->motor_panel) {
+        g_autofree char *spec = NULL;
+        const char *cp = s->motor_panel;
+        Chardev *chr;
+
+        if (*cp == ':') {
+            /* ":PORT" sugar: TCP server on loopback, no client wait */
+            spec = g_strdup_printf("tcp:127.0.0.1%s,server=on,wait=off",
+                                   cp);
+            cp = spec;
+        }
+        chr = qemu_chr_new("motor-panel", cp, NULL);
+        if (!chr) {
+            error_report("stm32n6: bad motor-panel '%s'", s->motor_panel);
+        } else {
+            qdev_prop_set_chr(motor, "chardev", chr);
+        }
+    }
     qdev_realize_and_unref(motor, NULL, &error_fatal);
     qdev_connect_gpio_out_named(tim_dev[m->pwmt], "ch", m->pwmch - 1,
                                 qdev_get_gpio_in_named(motor, "pwm", 0));
@@ -887,6 +905,22 @@ static void stm32n6_set_motor_route(Object *obj, const char *value,
     s->motor_route = g_strdup(value);
 }
 
+static char *stm32n6_get_motor_panel(Object *obj, Error **errp)
+{
+    STM32N6MachineState *s = STM32N6_MACHINE(obj);
+
+    return g_strdup(s->motor_panel);
+}
+
+static void stm32n6_set_motor_panel(Object *obj, const char *value,
+                                    Error **errp)
+{
+    STM32N6MachineState *s = STM32N6_MACHINE(obj);
+
+    g_free(s->motor_panel);
+    s->motor_panel = g_strdup(value);
+}
+
 static void stm32n6_machine_class_init(ObjectClass *oc, const void *data)
 {
     MachineClass *mc = MACHINE_CLASS(oc);
@@ -908,6 +942,9 @@ static void stm32n6_machine_class_init(ObjectClass *oc, const void *data)
     object_class_property_add_str(oc, "motor",
                                   stm32n6_get_motor_route,
                                   stm32n6_set_motor_route);
+    object_class_property_add_str(oc, "motor-panel",
+                                  stm32n6_get_motor_panel,
+                                  stm32n6_set_motor_panel);
     object_class_property_add_uint32_ptr(oc, "xspi1-size",
                                          offsetof(STM32N6MachineState,
                                                   xspi_size[0]),

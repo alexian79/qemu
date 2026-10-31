@@ -14,9 +14,13 @@
 #include "qemu/timer.h"
 #include "hw/core/irq.h"
 #include "hw/core/qdev-properties.h"
+#include "hw/core/qdev-properties-system.h"
 #include "migration/vmstate.h"
 #include "migration/qemu-file-types.h"
 #include "qapi/error.h"
+#include "qobject/qdict.h"
+#include "qobject/qjson.h"
+#include "qobject/qnum.h"
 #include "hw/misc/pwm_motor.h"
 
 #include <math.h>
@@ -33,18 +37,60 @@ static inline double pwm_motor_quarter(const PwmMotorState *s)
     return 2.0 * PI / (4.0 * (double)s->slots);
 }
 
-/* Signed asymptotic speed for the present input levels. */
+/*
+ * Signed asymptotic speed for the present drive state: the panel's
+ * duty/dir/en win over the GPIO inputs while panel manual mode is on;
+ * panel "load" is a per-cent droop of the applied bus voltage.
+ */
 static double pwm_motor_omega_inf(const PwmMotorState *s)
 {
     double v = 0.0;
 
-    if (s->en_level && s->pwm_level) {
+    if (s->panel_manual) {
+        if (s->panel_en && s->panel_duty > 0.0) {
+            v = (double) s->vbus_mv / 1e3 * s->panel_duty / 100.0 *
+                (1.0 - s->panel_load / 100.0);
+            if (!s->panel_dir) {
+                v = -v;
+            }
+        }
+    } else if (s->en_level && s->pwm_level) {
         v = (double) s->vbus_mv / 1e3;
         if (!s->dir_level) {
             v = -v;
         }
     }
-    return (double)s->rpm_per_volt * v * 2.0 * PI / 60.0;
+    return (double) s->rpm_per_volt * v * 2.0 * PI / 60.0;
+}
+
+static bool pwm_motor_en_eff(const PwmMotorState *s)
+{
+    return s->panel_manual ? s->panel_en : s->en_level;
+}
+
+static bool pwm_motor_dir_eff(const PwmMotorState *s)
+{
+    return s->panel_manual ? s->panel_dir : s->dir_level;
+}
+
+/* True while voltage is actually applied to the winding. */
+static bool pwm_motor_drive_on(const PwmMotorState *s)
+{
+    if (s->panel_manual) {
+        return s->panel_en && s->panel_duty > 0.0;
+    }
+    return s->en_level && s->pwm_level;
+}
+
+/* Bank drive-on time up to now; call before any drive-state change. */
+static void pwm_motor_measure_tick(PwmMotorState *s)
+{
+    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+
+    if (pwm_motor_drive_on(s)) {
+        s->on_ns += now - s->meas_ns;
+    }
+    s->meas_ns = now;
 }
 
 /* Closed-form rotor angle dt >= 0 seconds past the anchor. */
@@ -91,10 +137,12 @@ static void pwm_motor_emit(PwmMotorState *s)
 
     if (a != s->a_level) {
         s->a_level = a;
+        s->a_rises += a;
         qemu_set_irq(s->tach[0], a);
     }
     if (b != s->b_level) {
         s->b_level = b;
+        s->b_rises += b;
         qemu_set_irq(s->tach[1], b);
     }
 }
@@ -224,6 +272,7 @@ static void pwm_motor_pwm_input(void *opaque, int n, int level)
     if (n != 0 || s->pwm_level == (bool)level) {
         return;
     }
+    pwm_motor_measure_tick(s);
     s->pwm_level = (bool)level;
     pwm_motor_reanchor(s);
     pwm_motor_schedule(s);
@@ -236,6 +285,7 @@ static void pwm_motor_dir_input(void *opaque, int n, int level)
     if (n != 0 || s->dir_level == (bool)level) {
         return;
     }
+    pwm_motor_measure_tick(s);
     s->dir_level = (bool)level;
     pwm_motor_reanchor(s);
     pwm_motor_schedule(s);
@@ -248,9 +298,162 @@ static void pwm_motor_en_input(void *opaque, int n, int level)
     if (n != 0 || s->en_level == (bool)level) {
         return;
     }
+    pwm_motor_measure_tick(s);
     s->en_level = (bool)level;
     pwm_motor_reanchor(s);
     pwm_motor_schedule(s);
+}
+
+/*
+ * Panel interface: one JSON object per line in; one telemetry object
+ * per line out every 100 ms of virtual time while a client is up.
+ * Commands carry any of "manual", "en", "dir", "duty", "load"; a
+ * disconnect drops manual mode so the GPIO inputs take over again.
+ */
+static void pwm_motor_panel_send(PwmMotorState *s)
+{
+    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+    double dt = (double) (now - s->anchor_ns) / 1e9;
+    double omega = s->omega_inf +
+                   (s->omega0 - s->omega_inf) * exp(-dt / pwm_motor_tau(s));
+    double theta = pwm_motor_theta_at(s, dt);
+    double win_s = (double) (now - s->win_ns) / 1e9;
+    double deg = fmod(theta, 2.0 * PI) * 180.0 / PI;
+    double duty;
+    double af = 0.0;
+    double bf = 0.0;
+    g_autofree char *msg = NULL;
+
+    pwm_motor_measure_tick(s);
+    duty = s->panel_manual ? s->panel_duty
+                           : (win_s > 0.0 ? 100.0 * (double) s->on_ns /
+                             (win_s * 1e9) : 0.0);
+    if (win_s > 0.0) {
+        af = (double) (s->a_rises - s->win_a) / win_s;
+        bf = (double) (s->b_rises - s->win_b) / win_s;
+    }
+    if (deg < 0.0) {
+        deg += 360.0;
+    }
+    s->win_ns = now;
+    s->on_ns = 0;
+    s->win_a = s->a_rises;
+    s->win_b = s->b_rises;
+
+    msg = g_strdup_printf(
+        "{\"t\":%" PRId64 ",\"rpm\":%.1f,\"deg\":%.1f,\"rev\":%.2f,"
+        "\"manual\":%d,\"en\":%d,\"dir\":%d,\"duty\":%.1f,"
+        "\"load\":%.1f,\"a\":%" PRIu64 ",\"b\":%" PRIu64 ","
+        "\"af\":%.1f,\"bf\":%.1f,\"A\":%d,\"B\":%d,\"phase\":%u}\n",
+        now / 1000000, omega * 60.0 / (2.0 * PI), deg,
+        theta / (2.0 * PI), s->panel_manual ? 1 : 0,
+        pwm_motor_en_eff(s) ? 1 : 0, pwm_motor_dir_eff(s) ? 1 : 0,
+        duty, s->panel_load, s->a_rises, s->b_rises, af, bf,
+        s->a_level ? 1 : 0, s->b_level ? 1 : 0,
+        (unsigned int) (s->quarter & 3));
+    qemu_chr_fe_write_all(&s->chr, (const uint8_t *) msg, strlen(msg));
+}
+
+static void pwm_motor_panel_tick(void *opaque)
+{
+    PwmMotorState *s = opaque;
+
+    pwm_motor_panel_send(s);
+    timer_mod(s->panel_timer,
+              qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + 100 * SCALE_MS);
+}
+
+static bool pwm_motor_qget_bool(const QDict *q, const char *key, bool def)
+{
+    QObject *o = qdict_get(q, key);
+    int64_t i;
+
+    if (!o) {
+        return def;
+    }
+    if (qobject_type(o) == QTYPE_QBOOL) {
+        return qdict_get_bool(q, key);
+    }
+    if (qobject_type(o) == QTYPE_QNUM && qnum_get_try_int(qobject_to(QNum, o),
+                                                          &i)) {
+        return i != 0;
+    }
+    return def;
+}
+
+static double pwm_motor_qclamp(const QDict *q, const char *key, double def)
+{
+    QNum *n = qobject_to(QNum, qdict_get(q, key));
+    double v = n ? qnum_get_double(n) : def;
+
+    return v < 0.0 ? 0.0 : (v > 100.0 ? 100.0 : v);
+}
+
+static void pwm_motor_handle_line(PwmMotorState *s, const char *line)
+{
+    g_autoptr(QDict) q = NULL;
+    QObject *root;
+
+    if (!strcmp(line, "\n") || !strcmp(line, "")) {
+        return;
+    }
+    root = qobject_from_json(line, NULL);
+    q = qobject_to(QDict, root);
+    if (!q) {
+        qobject_unref(root);
+        return;
+    }
+
+    pwm_motor_measure_tick(s);
+    s->panel_manual = pwm_motor_qget_bool(q, "manual", s->panel_manual);
+    s->panel_en = pwm_motor_qget_bool(q, "en", s->panel_en);
+    s->panel_dir = pwm_motor_qget_bool(q, "dir", s->panel_dir);
+    s->panel_duty = pwm_motor_qclamp(q, "duty", s->panel_duty);
+    s->panel_load = pwm_motor_qclamp(q, "load", s->panel_load);
+    pwm_motor_reanchor(s);
+    pwm_motor_schedule(s);
+}
+
+static int pwm_motor_chr_can_read(void *opaque)
+{
+    return 1024;
+}
+
+static void pwm_motor_chr_read(void *opaque, const uint8_t *buf, int size)
+{
+    PwmMotorState *s = opaque;
+
+    for (int i = 0; i < size; i++) {
+        if (buf[i] == '\n') {
+            pwm_motor_handle_line(s, s->rx->str);
+            g_string_truncate(s->rx, 0);
+        } else if (buf[i] != '\r' && s->rx->len < 4096) {
+            g_string_append_c(s->rx, (char)buf[i]);
+        }
+    }
+}
+
+static void pwm_motor_chr_event(void *opaque, QEMUChrEvent event)
+{
+    PwmMotorState *s = opaque;
+
+    switch (event) {
+    case CHR_EVENT_OPENED:
+        timer_mod(s->panel_timer,
+                  qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + 1);
+        break;
+    case CHR_EVENT_CLOSED:
+        timer_del(s->panel_timer);
+        if (s->panel_manual) {
+            pwm_motor_measure_tick(s);
+            s->panel_manual = false;
+            pwm_motor_reanchor(s);
+            pwm_motor_schedule(s);
+        }
+        break;
+    default:
+        break;
+    }
 }
 
 static void pwm_motor_reset(DeviceState *dev)
@@ -262,14 +465,21 @@ static void pwm_motor_reset(DeviceState *dev)
     s->omega0 = 0.0;
     s->theta0 = 0.0;
     s->quarter = 0;
-    s->omega_inf = 0.0;
     s->pwm_level = false;
     s->dir_level = false;
     s->en_level = false;
+    s->omega_inf = pwm_motor_omega_inf(s);
     s->a_level = false;
     s->b_level = false;
+    s->a_rises = 0;
+    s->b_rises = 0;
+    s->on_ns = 0;
+    s->win_a = 0;
+    s->win_b = 0;
+    s->meas_ns = s->win_ns = s->anchor_ns;
     qemu_set_irq(s->tach[0], 0);
     qemu_set_irq(s->tach[1], 0);
+    pwm_motor_schedule(s);
 }
 
 static void pwm_motor_realize(DeviceState *dev, Error **errp)
@@ -286,6 +496,12 @@ static void pwm_motor_realize(DeviceState *dev, Error **errp)
         return;
     }
     s->timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, pwm_motor_tick, s);
+    s->panel_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, pwm_motor_panel_tick,
+                                  s);
+    s->rx = g_string_new("");
+    qemu_chr_fe_set_handlers(&s->chr, pwm_motor_chr_can_read,
+                             pwm_motor_chr_read, pwm_motor_chr_event,
+                             NULL, s, NULL, true);
     s->anchor_ns = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
 }
 
@@ -328,12 +544,25 @@ static const Property pwm_motor_properties[] = {
     DEFINE_PROP_UINT32("rpm-per-volt", PwmMotorState, rpm_per_volt, 1000),
     DEFINE_PROP_UINT32("tau-us", PwmMotorState, tau_us, 50000),
     DEFINE_PROP_UINT32("slots", PwmMotorState, slots, 12),
+    DEFINE_PROP_CHR("chardev", PwmMotorState, chr),
 };
+
+static int pwm_motor_post_load(void *opaque, int version_id)
+{
+    PwmMotorState *s = opaque;
+
+    if (qemu_chr_fe_backend_connected(&s->chr)) {
+        timer_mod(s->panel_timer,
+                  qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + 1);
+    }
+    return 0;
+}
 
 static const VMStateDescription vmstate_pwm_motor = {
     .name = "pwm-motor",
     .version_id = 1,
     .minimum_version_id = 1,
+    .post_load = pwm_motor_post_load,
     .fields = (const VMStateField[]) {
         VMSTATE_INT64(anchor_ns, PwmMotorState),
         VMSTATE_DOUBLE(omega0, PwmMotorState),
@@ -346,6 +575,18 @@ static const VMStateDescription vmstate_pwm_motor = {
         VMSTATE_BOOL(a_level, PwmMotorState),
         VMSTATE_BOOL(b_level, PwmMotorState),
         VMSTATE_TIMER_PTR(timer, PwmMotorState),
+        VMSTATE_BOOL(panel_manual, PwmMotorState),
+        VMSTATE_BOOL(panel_en, PwmMotorState),
+        VMSTATE_BOOL(panel_dir, PwmMotorState),
+        VMSTATE_DOUBLE(panel_duty, PwmMotorState),
+        VMSTATE_DOUBLE(panel_load, PwmMotorState),
+        VMSTATE_UINT64(a_rises, PwmMotorState),
+        VMSTATE_UINT64(b_rises, PwmMotorState),
+        VMSTATE_INT64(meas_ns, PwmMotorState),
+        VMSTATE_INT64(win_ns, PwmMotorState),
+        VMSTATE_INT64(on_ns, PwmMotorState),
+        VMSTATE_UINT64(win_a, PwmMotorState),
+        VMSTATE_UINT64(win_b, PwmMotorState),
         VMSTATE_END_OF_LIST()
     }
 };

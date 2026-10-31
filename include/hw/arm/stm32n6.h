@@ -44,6 +44,13 @@ struct STM32N6MachineState {
      * capture inputs, direction/enable from GPIO port pins (optional).
      */
     char *motor_route;
+
+    /*
+     * motor-panel=":5757" attaches the pwm-motor panel chardev:
+     * ":PORT" is loopback TCP server sugar, else any qemu_chr_new
+     * spec. JSON telemetry out, control commands in.
+     */
+    char *motor_panel;
     uint32_t xspi_size[3];
 };
 

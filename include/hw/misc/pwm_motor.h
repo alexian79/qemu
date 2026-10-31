@@ -37,6 +37,15 @@
  * a quarter slot the anchor is snapped onto the slot grid, so edge
  * times never accumulate error.
  *
+ * Panel interface (optional "chardev" link): newline-delimited JSON in
+ * both directions. Commands are objects with any of "manual", "en",
+ * "dir", "duty" (0..100), "load" (0..100); telemetry is emitted every
+ * 100 ms of virtual time while a client is attached. While "manual"
+ * is set the panel replaces the pwm/dir/en inputs with duty/dir/en
+ * (load is a per-cent speed droop); an input flip by the guest still
+ * only re-anchors the physics, and a panel disconnect returns control
+ * to the GPIO inputs.
+ *
  * Limitations (documented simplifications): no back-EMF current loop,
  * no Coulomb friction (a coasting wheel decays exponentially and never
  * holds against a load torque), duty is averaged over the chopper
@@ -46,6 +55,7 @@
 #ifndef HW_MISC_PWM_MOTOR_H
 #define HW_MISC_PWM_MOTOR_H
 
+#include "chardev/char-fe.h"
 #include "hw/core/qdev.h"
 
 #define TYPE_PWM_MOTOR "pwm-motor"
@@ -75,6 +85,21 @@ OBJECT_DECLARE_SIMPLE_TYPE(PwmMotorState, PWM_MOTOR)
  * @en_level: last level seen on the "en" input
  * @a_level: last level emitted on channel A
  * @b_level: last level emitted on channel B
+ * @chr: optional panel chardev backend
+ * @panel_timer: 100 ms telemetry timer (armed while a client is up)
+ * @panel_manual: panel drives en/dir/duty instead of the GPIO inputs
+ * @panel_en: panel enable request
+ * @panel_dir: panel direction request (high: forward)
+ * @panel_duty: panel drive duty, percent
+ * @panel_load: panel load, percent of speed droop
+ * @a_rises: cumulative rising edges emitted on A
+ * @b_rises: cumulative rising edges emitted on B
+ * @meas_ns: drive-on accumulation cursor (virtual ns)
+ * @win_ns: telemetry measurement window start (virtual ns)
+ * @on_ns: time the drive was on inside the window (ns)
+ * @win_a: A rise count at the window start
+ * @win_b: B rise count at the window start
+ * @rx: panel command line assembly buffer
  */
 struct PwmMotorState {
     DeviceState qdev;
@@ -98,6 +123,23 @@ struct PwmMotorState {
     bool en_level;
     bool a_level;
     bool b_level;
+
+    CharFrontend chr;
+    QEMUTimer *panel_timer;
+    bool panel_manual;
+    bool panel_en;
+    bool panel_dir;
+    double panel_duty;
+    double panel_load;
+
+    uint64_t a_rises;
+    uint64_t b_rises;
+    int64_t meas_ns;
+    int64_t win_ns;
+    int64_t on_ns;
+    uint64_t win_a;
+    uint64_t win_b;
+    GString *rx;
 };
 
 #endif /* HW_MISC_PWM_MOTOR_H */
