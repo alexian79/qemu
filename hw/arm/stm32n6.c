@@ -20,7 +20,7 @@
  *   cdc-socket="SPEC"   bridge the USB1 CDC gadget to a chardev via an
  *   in-QEMU CDC host proxy: ":PORT" (TCP server on lo), "chr:ID"
  *   (existing -chardev), or any comma-free qemu_chr_new spec.
- *   pwm="A0:TIM2:1,B1:TIM5:2" routes timer OC channel waveforms onto
+ *   pwm="A0:TIM2:1;B1:TIM5:2" routes timer OC channel waveforms onto
  *   GPIO pads (AF-mode IDR reads the channel); parsed at machine init.
  *
  * See the COPYING file in the top-level directory.
@@ -42,6 +42,7 @@
 #include "hw/gpio/stm32n6_gpio.h"
 #include "hw/misc/stm32n6_csi.h"
 #include "hw/misc/stm32n6_pwr.h"
+#include "hw/misc/pwm_motor.h"
 #include "hw/misc/stm32n6_rcc.h"
 #include "hw/usb/hcd-dwc2.h"
 #include "hw/usb/stm32n6_udc.h"
@@ -269,7 +270,8 @@ static const N6LptimInfo n6_lptims[] = {
     { "lptim5", 0x46003000, 140 },
 };
 
-static DeviceState *create_tim(STM32N6MachineState *s, const N6TimInfo *t)
+static DeviceState *create_tim(STM32N6MachineState *s, const N6TimInfo *t,
+                               uint32_t live_outputs)
 {
     DeviceState *dev = qdev_new(TYPE_STM32N6_TIM);
     g_autofree char *name = g_strdup_printf("stm32n6.%s", t->name);
@@ -278,6 +280,7 @@ static DeviceState *create_tim(STM32N6MachineState *s, const N6TimInfo *t)
     qdev_prop_set_uint8(dev, "channels", t->channels);
     qdev_prop_set_bit(dev, "advanced", t->advanced);
     qdev_prop_set_bit(dev, "wide32", t->wide32);
+    qdev_prop_set_uint32(dev, "live-outputs", live_outputs);
     sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
     sbd = SYS_BUS_DEVICE(dev);
     sysbus_mmio_map(sbd, 0, t->base);
@@ -332,7 +335,7 @@ static void create_watchdogs(STM32N6MachineState *s)
 }
 
 /*
- * pwm="A0:TIM2:1,B1:TIM5:2" routes timer output-compare channel pads to
+ * pwm="A0:TIM2:1;B1:TIM5:2" routes timer output-compare channel pads to
  * GPIO input lines so the pin (in AF mode) mirrors the channel waveform
  * in IDR. Channels beyond an instance's channel count are refused.
  */
@@ -343,7 +346,7 @@ static void stm32n6_route_pwm(STM32N6MachineState *s, DeviceState **tim_dev)
     if (!s->pwm_route) {
         return;
     }
-    entries = g_strsplit(s->pwm_route, ",", -1);
+    entries = g_strsplit(s->pwm_route, ";", -1);
     for (int i = 0; entries[i]; i++) {
         char portch;
         int pin, ch, port, t;
@@ -377,6 +380,122 @@ static void stm32n6_route_pwm(STM32N6MachineState *s, DeviceState **tim_dev)
         qdev_connect_gpio_out_named(tim_dev[t], "ch", ch - 1,
                                     qdev_get_gpio_in(s->gpio[port], pin));
     }
+}
+
+/* index into n6_tims[] by timer name prefix ("TIM3:1" -> tim3) */
+static int stm32n6_tim_lookup(const char *spec, int *ch_out)
+{
+    const char *colon = strchr(spec, ':');
+    int ch;
+
+    if (!colon || sscanf(colon + 1, "%d", &ch) != 1 || ch < 1) {
+        return -1;
+    }
+    for (int t = 0; t < ARRAY_SIZE(n6_tims); t++) {
+        size_t len = strlen(n6_tims[t].name);
+
+        if ((size_t)(colon - spec) == len &&
+            !g_ascii_strncasecmp(spec, n6_tims[t].name, len)) {
+            *ch_out = ch;
+            return t;
+        }
+    }
+    return -1;
+}
+
+/*
+ * motor="TIM2:2;TIM3:1;D0;D1" attaches a pwm-motor plant model: PWM
+ * from TIM2 output-compare channel 2, tach wheel channels A and B into
+ * TIM3 capture inputs "ti"[0] and "ti"[1] (the tach timer's two
+ * consecutive channels), and the optional direction (D0) and enable
+ * (D1) drive pins from GPIO port D. The PWM channel's timer is flagged
+ * live-output (before realize) so the waveform toggles with no CCxIE.
+ * Bad specs are reported and skipped.
+ */
+typedef struct {
+    int pwmt, pwmch, tacht, tachch;
+    char *dir;                        /* optional drive pin, e.g. "D0" */
+    char *en;
+} N6MotorSpec;
+
+static bool stm32n6_motor_parse(STM32N6MachineState *s, N6MotorSpec *m)
+{
+    g_auto(GStrv) parts = NULL;
+    int pwmt, tacht, pwmch = 0, tachch = 0, nparts = 0;
+
+    memset(m, 0, sizeof *m);
+    if (!s->motor_route) {
+        return false;
+    }
+    parts = g_strsplit(s->motor_route, ";", -1);
+    while (parts[nparts]) {
+        nparts++;
+    }
+    if (nparts < 2) {
+        error_report("stm32n6: motor '%s': need '<pwm-tim>:<ch>;"
+                     "<tach-tim>:<ch>[;dir[;en]]'", s->motor_route);
+        return false;
+    }
+    pwmt = stm32n6_tim_lookup(parts[0], &pwmch);
+    tacht = stm32n6_tim_lookup(parts[1], &tachch);
+    if (pwmt < 0 || tacht < 0) {
+        error_report("stm32n6: motor '%s': unknown timer or channel",
+                     s->motor_route);
+        return false;
+    }
+    if (pwmch < 1 || pwmch > n6_tims[pwmt].channels ||
+        tachch < 1 || tachch + 1 > n6_tims[tacht].channels) {
+        error_report("stm32n6: motor '%s': tach needs channels %d and %d, "
+                     "%s has %d", s->motor_route, tachch, tachch + 1,
+                     n6_tims[tacht].name, n6_tims[tacht].channels);
+        return false;
+    }
+    m->pwmt = pwmt;
+    m->pwmch = pwmch;
+    m->tacht = tacht;
+    m->tachch = tachch;
+    m->dir = nparts >= 3 ? g_strdup(parts[2]) : NULL;
+    m->en = nparts >= 4 ? g_strdup(parts[3]) : NULL;
+    return true;
+}
+
+static void stm32n6_motor_drive(STM32N6MachineState *s, DeviceState *motor,
+                                const char *name, const char *spec)
+{
+    char portch;
+    int pin;
+
+    if (!spec) {
+        return;
+    }
+    if (sscanf(spec, " %c%d", &portch, &pin) == 2) {
+        int port = g_ascii_toupper(portch) - 'A';
+
+        if (port >= 0 && port < NUM_N6_GPIOS && pin >= 0 && pin <= 15) {
+            qdev_connect_gpio_out(s->gpio[port], pin,
+                                  qdev_get_gpio_in_named(motor, name, 0));
+            return;
+        }
+    }
+    error_report("stm32n6: motor %s '%s' invalid", name, spec);
+}
+
+static void stm32n6_connect_motor(STM32N6MachineState *s,
+                                  DeviceState **tim_dev, N6MotorSpec *m)
+{
+    DeviceState *motor = qdev_new(TYPE_PWM_MOTOR);
+
+    qdev_realize_and_unref(motor, NULL, &error_fatal);
+    qdev_connect_gpio_out_named(tim_dev[m->pwmt], "ch", m->pwmch - 1,
+                                qdev_get_gpio_in_named(motor, "pwm", 0));
+    qdev_connect_gpio_out_named(motor, "tach", 0,
+        qdev_get_gpio_in_named(tim_dev[m->tacht], "ti", m->tachch - 1));
+    qdev_connect_gpio_out_named(motor, "tach", 1,
+        qdev_get_gpio_in_named(tim_dev[m->tacht], "ti", m->tachch));
+    stm32n6_motor_drive(s, motor, "dir", m->dir);
+    stm32n6_motor_drive(s, motor, "en", m->en);
+    g_free(m->dir);
+    g_free(m->en);
 }
 
 static DeviceState *create_usart(STM32N6MachineState *s,
@@ -668,16 +787,24 @@ static void stm32n6_machine_init(MachineState *machine)
     create_pwr(s);
     create_rcc(s);
     {
+        N6MotorSpec motor;
+        bool have_motor = stm32n6_motor_parse(s, &motor);
         DeviceState *tim_dev[ARRAY_SIZE(n6_tims)];
 
         for (int i = 0; i < ARRAY_SIZE(n6_tims); i++) {
-            tim_dev[i] = create_tim(s, &n6_tims[i]);
+            uint32_t live = (have_motor && i == motor.pwmt) ?
+                            BIT(motor.pwmch - 1) : 0;
+
+            tim_dev[i] = create_tim(s, &n6_tims[i], live);
         }
         for (int i = 0; i < ARRAY_SIZE(n6_lptims); i++) {
             create_lptim(s, i);
         }
         create_watchdogs(s);
         stm32n6_route_pwm(s, tim_dev);
+        if (have_motor) {
+            stm32n6_connect_motor(s, tim_dev, &motor);
+        }
     }
     {
         /* With cdc-socket the proxy is the host; no DWC2 controller. */
@@ -744,6 +871,22 @@ static void stm32n6_set_pwm_route(Object *obj, const char *value,
     s->pwm_route = g_strdup(value);
 }
 
+static char *stm32n6_get_motor_route(Object *obj, Error **errp)
+{
+    STM32N6MachineState *s = STM32N6_MACHINE(obj);
+
+    return g_strdup(s->motor_route);
+}
+
+static void stm32n6_set_motor_route(Object *obj, const char *value,
+                                    Error **errp)
+{
+    STM32N6MachineState *s = STM32N6_MACHINE(obj);
+
+    g_free(s->motor_route);
+    s->motor_route = g_strdup(value);
+}
+
 static void stm32n6_machine_class_init(ObjectClass *oc, const void *data)
 {
     MachineClass *mc = MACHINE_CLASS(oc);
@@ -762,6 +905,9 @@ static void stm32n6_machine_class_init(ObjectClass *oc, const void *data)
     object_class_property_add_str(oc, "pwm",
                                   stm32n6_get_pwm_route,
                                   stm32n6_set_pwm_route);
+    object_class_property_add_str(oc, "motor",
+                                  stm32n6_get_motor_route,
+                                  stm32n6_set_motor_route);
     object_class_property_add_uint32_ptr(oc, "xspi1-size",
                                          offsetof(STM32N6MachineState,
                                                   xspi_size[0]),

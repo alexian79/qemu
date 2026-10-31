@@ -33,10 +33,17 @@ struct STM32N6MachineState {
     char *cdc_socket;
     char *gpio_input_file;
     /*
-     * pwm="A0:TIM2:1,B1:TIM5:2" routes OC channel waveforms onto GPIO
+     * pwm="A0:TIM2:1;B1:TIM5:2" routes OC channel waveforms onto GPIO
      * pads (AF-mode IDR reads the channel); parsed at machine init.
      */
     char *pwm_route;
+
+    /*
+     * motor="TIM2:2;TIM3:1;D0;D1" attaches a pwm-motor plant: PWM from
+     * the first timer's channel, tach A/B into the second timer's two
+     * capture inputs, direction/enable from GPIO port pins (optional).
+     */
+    char *motor_route;
     uint32_t xspi_size[3];
 };
 

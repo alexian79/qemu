@@ -107,6 +107,7 @@ config STM32N6
     select STM32N6_LPTIM
     select STM32N6_IWDG
     select STM32N6_WWDG
+    select PWM_MOTOR
     select USB_DWC2
     select STM32N6_USBPHYC
 

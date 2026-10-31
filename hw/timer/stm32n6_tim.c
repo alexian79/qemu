@@ -40,9 +40,12 @@
  *    level is a pure function of (CNT, CCRx, mode, CCER enable/polarity,
  *    BDTR.MOE for advanced timers) and is emitted on the "ch" GPIO lines
  *    when it changes at an event evaluation.
- *  - Input capture is minimal: a C/C event with CCxS != 0 latches the
- *    current counter value into CCRx and sets CCxIF; there are no
- *    external TI inputs, so matches drive capture events.
+ *  - Input capture: a channel with CCxS != 0 is a capture channel.
+ *    The external "ti" input line n drives channel n's TI directly
+ *    (no input filters, no TI selection mux, complementary inputs not
+ *    modelled): an edge of the CCxP-selected polarity while CEN runs
+ *    latches CNT into CCRx and sets CCxIF, once per flag. The
+ *    internal compare grid never captures.
  *  - CR2, SMCR, BDTR, RCR, CCR5/CCR6, CCMR3, DTR2, ECR, TISEL, AF1/AF2,
  *    DCR and DMAR are plain R/W store-only registers.
  *
@@ -214,9 +217,9 @@ static void stm32n6_tim_cc_event(Stm32n6TimState *s, int ch, int64_t now)
  * (monotone, direction implied by the order). `inclusive` allows a match
  * exactly at v0 (used once after the counter is repositioned, so a
  * re-visit of the parked value is not reported twice per cycle).
- * Only matches that can raise an interrupt are tracked: matches on
- * channels with CCxIE clear are invisible to the guest (no DMA modelled)
- * and CCR > ARR never matches.
+ * Only interrupt-capable matches are tracked: capture channels latch
+ * on their TI input, channels with CCxIE clear are invisible to the
+ * guest (no DMA modelled) and CCR > ARR never matches.
  */
 static void stm32n6_tim_crossing_flags(Stm32n6TimState *s, int ch,
                                        int64_t now,
@@ -226,7 +229,8 @@ static void stm32n6_tim_crossing_flags(Stm32n6TimState *s, int ch,
     uint64_t ccr = s->ccr[ch] & stm32n6_tim_cnt_mask(s);
     bool hit;
 
-    if (!(s->dier & CCxIE(ch)) || ccr > s->arr_active) {
+    if (stm32n6_tim_is_capture(s, ch) ||
+        !(s->dier & CCxIE(ch)) || ccr > s->arr_active) {
         return;
     }
     if (v0 <= v1) {             /* up walk */
@@ -419,17 +423,65 @@ static void stm32n6_tim_recompute_irq(Stm32n6TimState *s)
 }
 
 /*
- * Arm the virtual timer for the earliest future event that can raise an
- * enabled interrupt: the next update wrap (UIE) or the next compare
- * match of a channel with CCxIE. Deadlines that round below 1 ns of
- * virtual time are clamped to now + 1; with product clock rates (a tick
- * is never shorter than a nanosecond for sane clk-hz) this is never
- * observable.
+ * Would this channel's "ch" level actually toggle with the present
+ * configuration? (PWM mode, enabled output, MOE released on advanced
+ * timers)
+ */
+static bool stm32n6_tim_live_ch(Stm32n6TimState *s, int ch)
+{
+    uint32_t mode = OCxM(s->ccmr[ch < 2 ? 0 : 1], ch);
+
+    if (!(s->ccer & CCxE(ch)) ||
+        (s->advanced && !(s->bdtr & BDTR_MOE))) {
+        return false;
+    }
+    return mode == OC_MODE_PWM1 || mode == OC_MODE_PWM2;
+}
+
+/*
+ * External capture input "ti"[n]: line n is the TI input of channel n
+ * directly. A CCxP-selected polarity edge while the counter runs
+ * latches CNT into CCRx via cc_event(); an edge arriving while the
+ * previous latch is still unread is dropped (hardware would flag an
+ * overrun; not modelled).
+ */
+static void stm32n6_tim_ti_irq(void *opaque, int n, int level)
+{
+    Stm32n6TimState *s = opaque;
+    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+    bool rising = level != 0;
+
+    if (n >= s->channels || n >= STM32N6_TIM_CH_COUNT) {
+        return;
+    }
+    if (s->ti_level[n] == rising) {
+        return;
+    }
+    s->ti_level[n] = rising;
+    if (!(s->cr1 & CR1_CEN) || !stm32n6_tim_is_capture(s, n)) {
+        return;
+    }
+    if (rising != (bool)(s->ccer & CCxP(n))) {
+        stm32n6_tim_cc_event(s, n, now);
+        stm32n6_tim_recompute_irq(s);
+    }
+}
+
+/*
+ * Arm the virtual timer for the earliest future event that has an
+ * observer: the next update wrap when UIE is set (or when a live-wired
+ * PWM output needs the wrap edge), and the next compare tick of a
+ * channel whose CCxIE is set or whose "ch" line is live-wired while
+ * the level truly toggles (0 < CCR <= ARR). Deadlines that round below
+ * 1 ns of virtual time are clamped to now + 1; with product clock
+ * rates (a tick is never shorter than a nanosecond for sane clk-hz)
+ * this is never observable.
  */
 static void stm32n6_tim_schedule(Stm32n6TimState *s)
 {
     int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
     int64_t when = -1;
+    bool live_wrap = false;
     int ch;
 
     if (!(s->cr1 & CR1_CEN)) {
@@ -437,7 +489,14 @@ static void stm32n6_tim_schedule(Stm32n6TimState *s)
         return;
     }
 
-    if (s->dier & DIER_UIE) {
+    for (ch = 0; ch < s->channels && ch < STM32N6_TIM_CH_COUNT; ch++) {
+        if ((s->live_outputs & BIT(ch)) &&
+            !stm32n6_tim_is_capture(s, ch) && stm32n6_tim_live_ch(s, ch)) {
+            live_wrap = true;
+        }
+    }
+
+    if ((s->dier & DIER_UIE) || live_wrap) {
         uint64_t p = stm32n6_tim_period(s);
         uint64_t d = stm32n6_tim_divider(s);
         uint64_t wrap_steps = (s->cr1 & CR1_DIR) ? (uint64_t)s->base_cnt + 1
@@ -452,10 +511,15 @@ static void stm32n6_tim_schedule(Stm32n6TimState *s)
         uint64_t p = stm32n6_tim_period(s);
         uint64_t d = stm32n6_tim_divider(s);
         uint64_t ccr = s->ccr[ch] & stm32n6_tim_cnt_mask(s);
+        bool edge = ccr > 0 && ccr <= s->arr_active &&
+                    !stm32n6_tim_is_capture(s, ch);
+        bool irq_need = edge && (s->dier & CCxIE(ch));
+        bool live_need = (s->live_outputs & BIT(ch)) && edge &&
+                         stm32n6_tim_live_ch(s, ch);
         uint64_t steps;
         int64_t t;
 
-        if (!(s->dier & CCxIE(ch)) || ccr > s->arr_active) {
+        if (!irq_need && !live_need) {
             continue;
         }
         /* steps until CNT == CCR, excluding a match at the parked value */
@@ -649,6 +713,7 @@ static void stm32n6_tim_write(void *opaque, hwaddr offset,
         stm32n6_tim_catch_up(s, now);
         s->ccer = value;
         stm32n6_tim_recompute_irq(s);
+        stm32n6_tim_schedule(s);
         return;
     case STM32N6_TIM_CNT:
         stm32n6_tim_catch_up(s, now);
@@ -825,6 +890,9 @@ static const VMStateDescription vmstate_stm32n6_tim = {
         VMSTATE_BOOL(eval_inclusive, Stm32n6TimState),
         VMSTATE_BOOL_ARRAY(out_level, Stm32n6TimState,
                            STM32N6_TIM_CH_COUNT),
+        VMSTATE_BOOL_ARRAY(ti_level, Stm32n6TimState,
+                           STM32N6_TIM_CH_COUNT),
+        VMSTATE_UINT32(live_outputs, Stm32n6TimState),
         VMSTATE_TIMER_PTR(timer, Stm32n6TimState),
         VMSTATE_END_OF_LIST()
     }
@@ -835,6 +903,7 @@ static const Property stm32n6_tim_properties[] = {
     DEFINE_PROP_BOOL("wide32", Stm32n6TimState, wide32, false),
     DEFINE_PROP_BOOL("advanced", Stm32n6TimState, advanced, false),
     DEFINE_PROP_UINT32("clk-hz", Stm32n6TimState, clk_hz, 24000000),
+    DEFINE_PROP_UINT32("live-outputs", Stm32n6TimState, live_outputs, 0),
 };
 
 static void stm32n6_tim_init(Object *obj)
@@ -848,6 +917,8 @@ static void stm32n6_tim_init(Object *obj)
                              STM32N6_TIM_IRQ_COUNT);
     qdev_init_gpio_out_named(DEVICE(obj), s->ch, STM32N6_TIM_CH_NAME,
                              STM32N6_TIM_CH_COUNT);
+    qdev_init_gpio_in_named(DEVICE(obj), stm32n6_tim_ti_irq, "ti",
+                            STM32N6_TIM_CH_COUNT);
 }
 
 static void stm32n6_tim_realize(DeviceState *dev, Error **errp)

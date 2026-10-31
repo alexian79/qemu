@@ -106,6 +106,13 @@ struct Stm32n6TimState {
     bool wide32;
     bool advanced;
 
+    /*
+     * bitmap of channels whose "ch" line is wired to an edge consumer
+     * (motor plant, pad route): the timer then arms for OC edge ticks
+     * even with CCxIE clear
+     */
+    uint32_t live_outputs;
+
     /* register file (CNT reads compute, EGR reads 0; not stored) */
     uint32_t cr1, cr2, smcr, dier;
     uint32_t sr;
@@ -157,6 +164,9 @@ struct Stm32n6TimState {
 
     /* last emitted level of each "ch" line */
     bool out_level[STM32N6_TIM_CH_COUNT];
+
+    /* last level seen on each external "ti" capture input */
+    bool ti_level[STM32N6_TIM_CH_COUNT];
 
     qemu_irq irq[STM32N6_TIM_IRQ_COUNT];
     qemu_irq ch[STM32N6_TIM_CH_COUNT];
