@@ -18,6 +18,7 @@
 #include "migration/vmstate.h"
 #include "migration/qemu-file-types.h"
 #include "qapi/error.h"
+#include "system/reset.h"
 #include "qobject/qdict.h"
 #include "qobject/qjson.h"
 #include "qobject/qnum.h"
@@ -654,6 +655,11 @@ static void pwm_motor_realize(DeviceState *dev, Error **errp)
                              pwm_motor_chr_read, pwm_motor_chr_event,
                              NULL, s, NULL, true);
     s->anchor_ns = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+    /*
+     * This device is not plugged to a bus (which, as its reset parent,
+     * would reset it): register a global reset, as vmcoreinfo does.
+     */
+    qemu_register_resettable(OBJECT(s));
 }
 
 /*

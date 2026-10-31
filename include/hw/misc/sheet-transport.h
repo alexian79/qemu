@@ -1,7 +1,9 @@
 /*
- * Sheet transport plant model: two driven roller domains moving a
- * 1D sheet along an arc-length path, with four through-beam progress
- * sensors and a JSON panel socket.
+ * Sheet transport plant model: two driven roller domains moving up to
+ * SHEET_MAX_SHEETS independent sheets of media along an arc-length
+ * path, with four through-beam progress sensors and a JSON panel
+ * socket. Sensors report the OR over all sheets, so several sheets
+ * may ride the bed at once exactly like a real feed train.
  *
  * Copyright (c) 2026
  *
@@ -18,6 +20,13 @@ OBJECT_DECLARE_SIMPLE_TYPE(SheetTransportState, SHEET_TRANSPORT)
 
 #define SHEET_ROLLERS 5
 #define SHEET_SENSORS 4
+
+#define SHEET_MAX_SHEETS 4
+
+typedef struct Sheet {
+    double s;               /* front edge arc length, mm */
+    double v;               /* mm/s */
+} Sheet;
 
 typedef struct SheetDomain {
     bool en_level;
@@ -50,10 +59,10 @@ struct SheetTransportState {
     uint32_t hold_mm_s;         /* stiction: stopped nips hold below this */
     bool sensor_ah[SHEET_SENSORS];
 
-    /* sheet */
-    bool present;
-    double s;               /* front edge arc length, mm */
-    double v;               /* mm/s */
+    /* media on the bed: index 0 = presented first (tail-most) */
+    uint32_t ns;
+    Sheet sh[SHEET_MAX_SHEETS];
+    bool frozen;            /* panel time freeze: physics halted */
 
     SheetDomain d[2];
     int64_t duty_ns;
@@ -62,7 +71,9 @@ struct SheetTransportState {
     uint32_t blocked;       /* sensor bits */
     uint32_t lvl;           /* emitted GPIO levels */
 
-    int64_t start_ns;
+    int64_t start_ns;       /* virtual time at reset */
+    int64_t paused_ns;      /* accumulated panel-freeze time */
+    int64_t pause_from;     /* virtual time freeze began (0 = running) */
 
     CharFrontend chr;
     GString *rx;

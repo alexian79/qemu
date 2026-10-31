@@ -10,17 +10,25 @@
  * static line reads as 0 % or 100 % and a square wave reads as its
  * duty. The panel interlock (pen) ANDs with the guest enable.
  *
- * The sheet is a segment of sheet-len-mm millimetres tracked by its
- * front edge. Force balance per unit mass: every nip pinching the
- * sheet drags it toward that nip's surface speed through a finite
- * traction cap (traction-mm-s2); demand past the cap is slip. A
- * stopped nip is a shorted motor: regen-like drag toward zero
- * (tau-brake-us, brake-mm-s2) that also stiction-holds the media
- * below hold-mm-s. A live nip and a stopped nip pinching at once
- * decelerate the sheet while slip grows at both nips (jam), so the
- * guest must hand domains off while both still grip. A feeder assist
- * carries the presented sheet to the first nip; with no nip under it
- * the sheet coasts against friction.
+ * Up to SHEET_MAX_SHEETS sheets ride the bed independently; sensors
+ * report the OR over all of them and a presented sheet may enter while
+ * earlier ones are still in transit (a second note is refused while the
+ * previous tail still occupies the input nip, like a real feed gate).
+ * A follower that reaches a slower leader pushes it (inelastic
+ * contact), so sheets can never interpenetrate.
+ *
+ * Force balance per unit mass: every nip pinching a sheet drags it
+ * toward that nip's surface speed through a finite traction cap
+ * (traction-mm-s2); demand past the cap is slip. A stopped nip is a
+ * shorted motor: regen-like drag toward zero (tau-brake-us,
+ * brake-mm-s2) that also stiction-holds the media below hold-mm-s.
+ * A live nip and a stopped nip pinching at once decelerate the sheet
+ * while slip grows at both nips (jam), so the guest must hand domains
+ * off while both still grip. A feeder assist carries the presented
+ * sheet to the first nip; with no nip under it a sheet coasts.
+ *
+ * The panel may freeze simulated time (cmd "freeze"): physics and the
+ * virtual clock halt while telemetry keeps flowing, for plotting.
  *
  * Four through-beam progress sensors report a GPIO level per sensor:
  * active-high sensors read 1 while the sheet blocks the beam,
@@ -44,6 +52,7 @@
 #include "migration/vmstate.h"
 #include "migration/qemu-file-types.h"
 #include "qapi/error.h"
+#include "system/reset.h"
 #include "qobject/qdict.h"
 #include "qobject/qjson.h"
 #include "qobject/qnum.h"
@@ -121,19 +130,21 @@ static void st_duty_update(SheetTransportState *s, int64_t now_ns)
     s->duty_ns = now_ns;
 }
 
-static bool st_roller_contact(const SheetTransportState *s, int roller)
+static bool st_roller_contact_at(const SheetTransportState *s, int roller,
+                                 const Sheet *sh)
 {
-    double sb = s->s - s->sheet_len_mm;
+    double sb = sh->s - s->sheet_len_mm;
 
     return ST_ROLLER_S(s, roller) + ST_CONTACT_HALF > sb &&
-           ST_ROLLER_S(s, roller) - ST_CONTACT_HALF < s->s;
+           ST_ROLLER_S(s, roller) - ST_CONTACT_HALF < sh->s;
 }
 
-/* does any roller of this domain pinch the sheet? */
-static bool st_domain_contact(const SheetTransportState *s, int dom)
+/* does any roller of this domain pinch this sheet? */
+static bool st_domain_contact(const SheetTransportState *s, const Sheet *sh,
+                              int dom)
 {
     for (int k = 0; k < SHEET_ROLLERS; k++) {
-        if (st_domain_of(k) == dom && st_roller_contact(s, k)) {
+        if (st_domain_of(k) == dom && st_roller_contact_at(s, k, sh)) {
             return true;
         }
     }
@@ -159,13 +170,14 @@ static void st_emit_sensors(SheetTransportState *s)
 {
     uint32_t blocked = 0;
 
-    if (s->present) {
-        for (int i = 0; i < SHEET_SENSORS; i++) {
-            double se = st_sensor_s(s, i);
+    for (int i = 0; i < SHEET_SENSORS; i++) {
+        double se = st_sensor_s(s, i);
 
-            if (s->s > se - ST_WIN_HALF &&
-                s->s - s->sheet_len_mm < se + ST_WIN_HALF) {
+        for (uint32_t k = 0; k < s->ns; k++) {
+            if (s->sh[k].s > se - ST_WIN_HALF &&
+                s->sh[k].s - s->sheet_len_mm < se + ST_WIN_HALF) {
                 blocked |= 1u << i;
+                break;
             }
         }
     }
@@ -173,20 +185,23 @@ static void st_emit_sensors(SheetTransportState *s)
         return;
     }
     s->blocked = blocked;
+    /*
+     * Re-assert every line, not just the changed ones: the guest GPIO
+     * model only refreshes its IDR when a line is driven, so a stale or
+     * never-driven input must be corrected whenever anything moves.
+     */
     for (int i = 0; i < SHEET_SENSORS; i++) {
         bool b = blocked & (1u << i);
         uint32_t lvl = s->sensor_ah[i] ? b : !b;
 
-        if (((s->lvl >> i) & 1u) != lvl) {
-            s->lvl = (s->lvl & ~(1u << i)) | (lvl << i);
-            qemu_set_irq(s->sense[i], (int) lvl);
-        }
+        s->lvl = (s->lvl & ~(1u << i)) | (lvl << i);
+        qemu_set_irq(s->sense[i], (int) lvl);
     }
 }
 
 static bool st_active(const SheetTransportState *s)
 {
-    if (s->present) {
+    if (s->ns && !s->frozen) {
         return true;
     }
     for (int i = 0; i < 2; i++) {
@@ -206,66 +221,84 @@ static void st_wake(SheetTransportState *s)
 }
 
 /*
- * Sheet force balance, per unit mass (mm/s^2). Every nip pinching the
- * sheet drags it toward that nip's surface speed through a finite
- * traction limit (grip force / mass): demand beyond the limit means the
- * nip slips. A live nip pulls toward the motor surface; a stopped nip
- * brakes toward zero with regen-like drag. When a live and a stopped nip
- * pinch at once the sheet decelerates while slip grows at both nips --
- * exactly the signature the jam detection reports. Stopped nips hold the
- * media below a stiction speed.
+ * Per-sheet force balance, per unit mass (mm/s^2). Every nip pinching
+ * the sheet drags it toward that nip's surface speed through a finite
+ * traction limit (grip force / mass): demand beyond the limit means
+ * the nip slips. A live nip pulls toward the motor surface; a stopped
+ * nip brakes toward zero with regen-like drag. When a live and a
+ * stopped nip pinch at once the sheet decelerates while slip grows at
+ * both nips -- exactly the signature the jam detection reports.
+ * Stopped nips hold the media below a stiction speed. Followers push
+ * slower leaders; sheets that clear the exit sensor leave the bed.
  */
 static void st_step(SheetTransportState *s, double dt)
 {
-    bool livec = false;
-    bool deadc = false;
-    double a = 0.0;
-
     for (int i = 0; i < 2; i++) {
         double tgt = st_w_target(s, i);
 
         s->d[i].w += (tgt - s->d[i].w) *
                      (1.0 - exp(-dt / (s->tau_motor_us / 1e6)));
     }
-    if (!s->present) {
-        return;
-    }
-    for (int i = 0; i < 2; i++) {
-        double f;
+    for (uint32_t k = 0; k < s->ns; k++) {
+        Sheet *sh = &s->sh[k];
+        bool livec = false;
+        bool deadc = false;
+        double a = 0.0;
 
-        if (!st_domain_contact(s, i)) {
-            continue;
+        for (int i = 0; i < 2; i++) {
+            double f;
+
+            if (!st_domain_contact(s, sh, i)) {
+                continue;
+            }
+            if (st_live(s, i)) {
+                livec = true;
+                f = (st_nip_u(s, i) - sh->v) / (s->tau_grip_us / 1e6);
+                a += st_clamp(f, (double) s->traction_mms2);
+            } else {
+                deadc = true;
+                f = -sh->v / (s->tau_brake_us / 1e6);
+                a += st_clamp(f, (double) s->brake_mms2);
+            }
         }
-        if (st_live(s, i)) {
-            livec = true;
-            f = (st_nip_u(s, i) - s->v) / (s->tau_grip_us / 1e6);
-            a += st_clamp(f, (double) s->traction_mms2);
+        if (livec || deadc) {
+            sh->v += a * dt;
+            if (!livec && fabs(sh->v) < (double) s->hold_mm_s) {
+                sh->v = 0.0;   /* stopped nips clamp the media */
+            }
+        } else if (sh->s < ST_ROLLER_S(s, 0) - ST_CONTACT_HALF) {
+            /* feeder assist up to the first nip */
+            sh->v += st_clamp((s->feed_mm_s - sh->v) / ST_FEED_TAU,
+                              4000.0) * dt;
         } else {
-            deadc = true;
-            f = -s->v / (s->tau_brake_us / 1e6);
-            a += st_clamp(f, (double) s->brake_mms2);
+            sh->v *= exp(-dt / (s->tau_coast_us / 1e6));
+            if (fabs(sh->v) < 2.0) {
+                sh->v = 0.0;
+            }
+        }
+        sh->s += sh->v * dt;
+        if (sh->s < 0.0) {
+            sh->s = 0.0;
         }
     }
-    if (livec || deadc) {
-        s->v += a * dt;
-        if (!livec && fabs(s->v) < (double) s->hold_mm_s) {
-            s->v = 0.0;   /* stopped nips clamp the media: no creep */
-        }
-    } else if (s->s < ST_ROLLER_S(s, 0) - ST_CONTACT_HALF) {
-        /* feeder assist up to the first nip */
-        s->v += st_clamp((s->feed_mm_s - s->v) / ST_FEED_TAU, 4000.0) * dt;
-    } else {
-        s->v *= exp(-dt / (s->tau_coast_us / 1e6));
-        if (fabs(s->v) < 2.0) {
-            s->v = 0.0;
+    /* no interpenetration: a follower pushes its leader along */
+    for (uint32_t k = s->ns; k-- > 1; ) {
+        Sheet *f = &s->sh[k], *l = &s->sh[k - 1];
+
+        if (f->s > l->s - s->sheet_len_mm) {
+            f->s = l->s - s->sheet_len_mm;
+            if (f->v > l->v) {
+                l->v = f->v;
+            }
         }
     }
-    s->s += s->v * dt;
-    if (s->s < -(double) s->sheet_len_mm) {
-        s->s = -(double) s->sheet_len_mm;
-    }
-    if (s->s - s->sheet_len_mm > st_sensor_s(s, 3) + ST_WIN_HALF) {
-        s->present = false;   /* tail cleared the exit sensor: gone */
+    /* tail cleared the exit sensor: sheet gone */
+    while (s->ns && s->sh[0].s - s->sheet_len_mm >
+           st_sensor_s(s, 3) + ST_WIN_HALF) {
+        for (uint32_t k = 0; k + 1 < s->ns; k++) {
+            s->sh[k] = s->sh[k + 1];
+        }
+        s->ns--;
     }
 }
 
@@ -274,6 +307,9 @@ static void st_tick(void *opaque)
     SheetTransportState *s = opaque;
     int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
 
+    if (s->frozen) {
+        return;         /* panel time freeze: clock and physics halt */
+    }
     st_duty_update(s, now);
     st_step(s, 0.001);
     st_emit_sensors(s);
@@ -311,13 +347,13 @@ static void st_input_en(void *opaque, int n, int level)
 
 static const char *st_state_str(const SheetTransportState *s)
 {
-    if (!s->present) {
+    if (!s->ns) {
         return "IDLE";
     }
-    if (s->s - s->sheet_len_mm < 0.0) {
+    if (s->sh[0].s - s->sheet_len_mm < 0.0) {
         return "FEED";
     }
-    if (s->s <= st_sensor_s(s, 3) + ST_WIN_HALF) {
+    if (s->sh[0].s <= st_sensor_s(s, 3) + ST_WIN_HALF) {
         return "RUN";
     }
     return "EXIT";
@@ -328,8 +364,9 @@ static void st_send_cfg(SheetTransportState *s)
     GString *g = g_string_new("{\"type\":\"cfg\"");
 
     g_string_append_printf(g, ",\"L\":%" PRIu32 ",\"sheetLen\":%" PRIu32
-                         ",\"rollerR\":%" PRIu32,
-                         s->length_mm, s->sheet_len_mm, s->roller_r_mm);
+                         ",\"rollerR\":%" PRIu32 ",\"maxSheets\":%d",
+                         s->length_mm, s->sheet_len_mm, s->roller_r_mm,
+                         SHEET_MAX_SHEETS);
     g_string_append(g, ",\"rollers\":{\"s\":[");
     for (int k = 0; k < SHEET_ROLLERS; k++) {
         g_string_append_printf(g, "%s%.1f", k ? "," : "",
@@ -349,23 +386,53 @@ static void st_send_cfg(SheetTransportState *s)
     g_string_free(g, TRUE);
 }
 
+/* virtual time since reset with panel freezes removed */
+static int64_t st_tel_ns(const SheetTransportState *s, int64_t now)
+{
+    int64_t t = now - s->start_ns - s->paused_ns;
+
+    return s->frozen ? t - (now - s->pause_from) : t;
+}
+
 static void st_send_tel(SheetTransportState *s)
 {
     int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
     bool cont[2];
     double slip[2];
-    double smax = 0.0;
-    int livec = 0;
-    int deadc = 0;
     GString *g;
 
     st_duty_update(s, now);
+    memset(cont, 0, sizeof cont);
+    memset(slip, 0, sizeof slip);
     for (int i = 0; i < 2; i++) {
-        cont[i] = s->present && st_domain_contact(s, i);
-        slip[i] = cont[i] ? st_nip_u(s, i) - s->v : 0.0;
-        if (cont[i]) {
-            if (fabs(slip[i]) > smax) {
-                smax = fabs(slip[i]);
+        for (uint32_t k = 0; k < s->ns; k++) {
+            if (!st_domain_contact(s, &s->sh[k], i)) {
+                continue;
+            }
+            double sl = st_nip_u(s, i) - s->sh[k].v;
+
+            if (!cont[i] || fabs(sl) > fabs(slip[i])) {
+                cont[i] = true;
+                slip[i] = sl;
+            }
+        }
+    }
+    g = g_string_new("{\"type\":\"tel\"");
+    g_string_append_printf(g, ",\"t\":%" PRId64, st_tel_ns(s, now));
+    g_string_append(g, ",\"sheets\":[");
+    for (uint32_t k = 0; k < s->ns; k++) {
+        const Sheet *sh = &s->sh[k];
+        double smax = 0.0;
+        int livec = 0;
+        int deadc = 0;
+
+        for (int i = 0; i < 2; i++) {
+            if (!st_domain_contact(s, sh, i)) {
+                continue;
+            }
+            double sl = fabs(st_nip_u(s, i) - sh->v);
+            if (sl > smax) {
+                smax = sl;
             }
             if (st_live(s, i)) {
                 livec++;
@@ -373,16 +440,14 @@ static void st_send_tel(SheetTransportState *s)
                 deadc++;
             }
         }
+        g_string_append_printf(g, "%s{\"s\":%.1f,\"v\":%.1f,\"slip\":%.1f,"
+                               "\"jam\":%d,\"hold\":%d}", k ? "," : "",
+                               sh->s, sh->v, smax,
+                               livec && deadc && smax > 60.0 ? 1 : 0,
+                               !livec && deadc &&
+                               fabs(sh->v) < (double) s->hold_mm_s ? 1 : 0);
     }
-    g = g_string_new("{\"type\":\"tel\"");
-    g_string_append_printf(g, ",\"t\":%" PRId64, now - s->start_ns);
-    g_string_append_printf(g, ",\"sheet\":{\"present\":%d,\"s\":%.1f,"
-                           "\"v\":%.1f,\"slip\":%.1f,\"jam\":%d,\"hold\":%d}",
-                           s->present ? 1 : 0, s->s, s->v, smax,
-                           livec && deadc && smax > 60.0 ? 1 : 0,
-                           s->present && !livec && deadc &&
-                           fabs(s->v) < (double) s->hold_mm_s ? 1 : 0);
-    g_string_append(g, ",\"rollers\":[");
+    g_string_append(g, "],\"rollers\":[");
     for (int k = 0; k < SHEET_ROLLERS; k++) {
         g_string_append_printf(g, "%s{\"w\":%.2f,\"surface\":%.1f}",
                                k ? "," : "",
@@ -413,8 +478,10 @@ static void st_send_tel(SheetTransportState *s)
         g_string_append_printf(g, "%s%d", i ? "," : "",
                                (int) ((s->lvl >> i) & 1u));
     }
-    g_string_append_printf(g, "],\"pen\":%d,\"state\":\"%s\"}\n",
-                           s->pen ? 1 : 0, st_state_str(s));
+    g_string_append_printf(g, "],\"pen\":%d,\"frozen\":%d,\"ns\":%" PRIu32
+                           ",\"state\":\"%s\"}\n",
+                           s->pen ? 1 : 0, s->frozen ? 1 : 0, s->ns,
+                           st_state_str(s));
     qemu_chr_fe_write_all(&s->chr, (const uint8_t *) g->str, g->len);
     g_string_free(g, TRUE);
 }
@@ -474,24 +541,51 @@ static void st_handle_line(SheetTransportState *s, const char *line)
     if (qs) {
         const char *cmd = qstring_get_str(qs);
 
-        if (!strcmp(cmd, "present") && !s->present) {
-            s->present = true;
-            s->s = 0.0;
-            s->v = 0.0;
+        if (!strcmp(cmd, "present")) {
+            if (s->ns >= SHEET_MAX_SHEETS) {
+                error_report("sheet-transport: present refused, "
+                             "bed full (%u sheets)", s->ns);
+            } else if (s->ns && s->sh[s->ns - 1].s - s->sheet_len_mm <
+                       ST_ROLLER_S(s, 0) + ST_CONTACT_HALF) {
+                error_report("sheet-transport: present refused, previous "
+                             "tail still in the input nip");
+            } else {
+                s->sh[s->ns].s = 0.0;
+                s->sh[s->ns].v = 0.0;
+                s->ns++;
+            }
         } else if (!strcmp(cmd, "en")) {
             s->pen = st_qbool(q, "on", true);
+        } else if (!strcmp(cmd, "freeze")) {
+            bool on = st_qbool(q, "on", true);
+            int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+
+            if (on && !s->frozen) {
+                s->pause_from = now;
+            } else if (!on && s->frozen) {
+                s->paused_ns += now - s->pause_from;
+                s->pause_from = 0;
+                st_duty_update(s, now);  /* swallow the frozen interval */
+            }
+            s->frozen = on;
         } else if (!strcmp(cmd, "stop")) {
             s->pen = false;
             for (int i = 0; i < 2; i++) {
                 s->d[i].manual = false;
             }
         } else if (!strcmp(cmd, "reset")) {
-            s->present = false;
-            s->s = 0.0;
-            s->v = 0.0;
+            s->ns = 0;
             for (int i = 0; i < 2; i++) {
                 s->d[i].manual = false;
                 s->d[i].p_duty = 0.0;
+            }
+        } else if (!strcmp(cmd, "duty")) {
+        } else if (!strcmp(cmd, "en")) {
+            s->pen = st_qbool(q, "on", true);
+        } else if (!strcmp(cmd, "stop")) {
+            s->pen = false;
+            for (int i = 0; i < 2; i++) {
+                s->d[i].manual = false;
             }
         } else if (!strcmp(cmd, "duty")) {
             int m = (int) st_qnum(q, "m", 0);
@@ -567,13 +661,14 @@ static void st_reset(DeviceState *dev)
 {
     SheetTransportState *s = SHEET_TRANSPORT(dev);
 
-    s->present = false;
-    s->s = 0.0;
-    s->v = 0.0;
+    s->ns = 0;
+    s->frozen = false;
     s->pen = true;
     s->blocked = 0;
     s->lvl = 0;
     s->start_ns = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+    s->paused_ns = 0;
+    s->pause_from = 0;
     s->duty_ns = s->start_ns;
     for (int i = 0; i < 2; i++) {
         s->d[i] = (SheetDomain){ .dir_level = true };
@@ -607,6 +702,11 @@ static void st_realize(DeviceState *dev, Error **errp)
     s->panel_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, st_panel_tick, s);
     qemu_chr_fe_set_handlers(&s->chr, st_chr_can_read, st_chr_read,
                              st_chr_event, NULL, s, NULL, true);
+    /*
+     * This device is not plugged to a bus (which, as its reset parent,
+     * would reset it): register a global reset, as vmcoreinfo does.
+     */
+    qemu_register_resettable(OBJECT(s));
 }
 
 static int st_post_load(void *opaque, int version_id)
@@ -617,6 +717,8 @@ static int st_post_load(void *opaque, int version_id)
         timer_mod(s->panel_timer,
                   qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + 1);
     }
+    /* incoming GPIO input levels are not migrated: force a full re-assert */
+    s->blocked = UINT32_MAX;
     st_emit_sensors(s);
     st_wake(s);
     return 0;
@@ -662,22 +764,36 @@ static const VMStateInfo vmstate_info_st_double = {
     VMSTATE_ST_DOUBLE(d[_i].p_duty, SheetTransportState),              \
     VMSTATE_ST_DOUBLE(d[_i].p_dir, SheetTransportState)
 
-static const VMStateDescription vmstate_sheet_transport = {
-    .name = "sheet-transport",
+static const VMStateDescription vmstate_sheet_edge = {
+    .name = "sheet-transport/sheet",
     .version_id = 1,
     .minimum_version_id = 1,
+    .fields = (const VMStateField[]) {
+        VMSTATE_ST_DOUBLE(s, Sheet),
+        VMSTATE_ST_DOUBLE(v, Sheet),
+        VMSTATE_END_OF_LIST()
+    }
+};
+
+static const VMStateDescription vmstate_sheet_transport = {
+    .name = "sheet-transport",
+    .version_id = 2,
+    .minimum_version_id = 2,
     .post_load = st_post_load,
     .fields = (const VMStateField[]) {
-        VMSTATE_BOOL(present, SheetTransportState),
-        VMSTATE_ST_DOUBLE(s, SheetTransportState),
-        VMSTATE_ST_DOUBLE(v, SheetTransportState),
+        VMSTATE_UINT32_V(ns, SheetTransportState, 2),
+        VMSTATE_STRUCT_ARRAY(sh, SheetTransportState, SHEET_MAX_SHEETS, 2,
+                             vmstate_sheet_edge, Sheet),
+        VMSTATE_BOOL_V(frozen, SheetTransportState, 2),
         VMSTATE_ST_DOMAIN(0),
         VMSTATE_ST_DOMAIN(1),
         VMSTATE_INT64(duty_ns, SheetTransportState),
         VMSTATE_BOOL(pen, SheetTransportState),
         VMSTATE_UINT32(blocked, SheetTransportState),
         VMSTATE_UINT32(lvl, SheetTransportState),
-        VMSTATE_INT64(start_ns, SheetTransportState),
+        VMSTATE_INT64_V(start_ns, SheetTransportState, 2),
+        VMSTATE_INT64_V(paused_ns, SheetTransportState, 2),
+        VMSTATE_INT64_V(pause_from, SheetTransportState, 2),
         VMSTATE_TIMER_PTR(timer, SheetTransportState),
         VMSTATE_END_OF_LIST()
     }
