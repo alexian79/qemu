@@ -221,8 +221,8 @@ static void st_step(SheetTransportState *s, double dt)
     if (s->s < -(double) s->sheet_len_mm) {
         s->s = -(double) s->sheet_len_mm;
     }
-    if (s->s - s->sheet_len_mm > (double) s->length_mm + 40.0) {
-        s->present = false;   /* fully away */
+    if (s->s - s->sheet_len_mm > st_sensor_s(s, 3) + ST_WIN_HALF) {
+        s->present = false;   /* tail cleared the exit sensor: gone */
     }
 }
 
@@ -333,9 +333,9 @@ static void st_send_tel(SheetTransportState *s)
         bool dir = d->manual ? (d->p_dir > 0) : d->dir_level;
 
         g_string_append_printf(g, "%s{\"en\":%d,\"dir\":%d,\"duty\":%.3f,"
-                               "\"rpm\":%.0f,\"surface\":%.1f}",
+                               "\"rpm\":%.0f,\"w\":%.2f,\"surface\":%.1f}",
                                i ? "," : "", live ? 1 : 0, dir ? 1 : -1,
-                               duty, d->w * 60.0 / (2.0 * M_PI),
+                               duty, d->w * 60.0 / (2.0 * M_PI), d->w,
                                d->w * s->roller_r_mm);
     }
     g_string_append(g, "],\"blocked\":[");
