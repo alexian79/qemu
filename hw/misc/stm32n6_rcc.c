@@ -262,8 +262,8 @@ enum Stm32n6RccReg {
  *                The CSS flags in CIFR stay plain RW.
  */
 static const uint32_t stm32n6_rcc_ready_mask[RCC_NUM_REGS] = {
-    [RCC_SR]   = 0x00000BF3,
-    [RCC_CIFR] = 0x00000BF3,
+    [RCC_SR]   = 0x00000F1F,
+    [RCC_CIFR] = 0x00000F1F,
 };
 
 /* CR / CSR / CCR enable bits: LSI/LSE/MSI/HSI/HSEON, PLL1..4ON. */
@@ -271,11 +271,14 @@ static const uint32_t stm32n6_rcc_ready_mask[RCC_NUM_REGS] = {
 /* STOPCR enable bits: MSISTOPEN, HSISTOPEN. */
 #define RCC_STOPON_BITS  0x00000003
 
-/* CFGR1 switch-request / switch-status field pairs. */
-#define RCC_CFGR1_CPUSW_MASK    0x000F0000
-#define RCC_CFGR1_CPUSWS_MASK   0x00F00000
-#define RCC_CFGR1_SYSSW_MASK    0xF0000000
-#define RCC_CFGR1_SYSSWS_MASK   0xF0000000
+/*
+ * CFGR1 switch-request / switch-status field pairs, per RM0486:
+ * CPUSW [17:16] -> CPUSWS [21:20], SYSSW [25:24] -> SYSSWS [29:28].
+ */
+#define RCC_CFGR1_CPUSW_MASK    0x00030000
+#define RCC_CFGR1_CPUSWS_MASK   0x00300000
+#define RCC_CFGR1_SYSSW_MASK    0x03000000
+#define RCC_CFGR1_SYSSWS_MASK   0x30000000
 
 /*
  * Set / clear alias banks. A write of @set_reg ORs (masked by @wmask)
@@ -394,12 +397,16 @@ static void stm32n6_rcc_write(void *opaque, hwaddr addr, uint64_t value,
     }
     s->regs[reg] = v;
     if (reg == RCC_CFGR1) {
-        /* Clock switching is instantaneous: the SWS status follows SW. */
-        uint32_t cfgr1 = v & ~RCC_CFGR1_CPUSWS_MASK;
+        /*
+         * Clock switching is instantaneous: the SWS status follows SW,
+         * shifted up by one nibble (SYSSW [25:24] -> SYSSWS [29:28]).
+         */
+        uint32_t cfgr1 = v;
 
         cfgr1 = (cfgr1 & ~RCC_CFGR1_SYSSWS_MASK) |
-                ((cfgr1 & RCC_CFGR1_SYSSW_MASK) >> 4);
-        cfgr1 |= (v & RCC_CFGR1_CPUSW_MASK) << 4;
+                ((v & RCC_CFGR1_SYSSW_MASK) << 4);
+        cfgr1 = (cfgr1 & ~RCC_CFGR1_CPUSWS_MASK) |
+                ((v & RCC_CFGR1_CPUSW_MASK) << 4);
         s->regs[reg] = cfgr1;
     }
 }

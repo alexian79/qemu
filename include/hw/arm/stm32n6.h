@@ -58,6 +58,12 @@ struct STM32N6MachineState {
      */
     DeviceState *adc[2];
     uint32_t xspi_size[3];
+    /*
+     * boot-base="0x70000000" moves the CM55 secure vector base away
+     * from the default ITCM boot at 0x10000000 (FSBL), e.g. to the
+     * XSPI2 XIP window for an SB image.
+     */
+    uint32_t boot_base;
 };
 
 #endif /* HW_ARM_STM32N6_H */

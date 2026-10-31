@@ -22,6 +22,9 @@
  *   (existing -chardev), or any comma-free qemu_chr_new spec.
  *   pwm="A0:TIM2:1;B1:TIM5:2" routes timer OC channel waveforms onto
  *   GPIO pads (AF-mode IDR reads the channel); parsed at machine init.
+ *   boot-base=0xNNNNNNNN moves the CM55 secure vector base away from
+ *   the default ITCM boot at 0x10000000, e.g. 0x70000000 to execute an
+ *   SB image XIP from the XSPI2 window (pair it with xspi2-size=NN).
  *
  * See the COPYING file in the top-level directory.
  */
@@ -123,6 +126,7 @@ static const N6StubInfo n6_stubs[] = {
     { "dcmipp", 0x48002000, 0x1000 },
     { "dcmi",   0x48028400, 0x1000 },
     { "xspim",  0x4802b400, 0x400 },
+    { "dbgmcu", 0x44001000, 0x800 },
 };
 
 static const struct GpioMap {
@@ -768,7 +772,8 @@ static void stm32n6_machine_init(MachineState *machine)
                          NUM_N6_NVIC_IRQS + 1);
     qdev_prop_set_string(DEVICE(&s->armv7m), "cpu-type",
                          ARM_CPU_TYPE_NAME("cortex-m55"));
-    qdev_prop_set_uint32(DEVICE(&s->armv7m), "init-svtor", 0x10000000);
+    qdev_prop_set_uint32(DEVICE(&s->armv7m), "init-svtor",
+                         s->boot_base ? s->boot_base : 0x10000000);
     armv7mdev = DEVICE(&s->armv7m);
     object_property_set_link(OBJECT(&s->armv7m), "memory",
                              OBJECT(system_memory), &error_abort);
@@ -994,6 +999,10 @@ static void stm32n6_machine_class_init(ObjectClass *oc, const void *data)
     object_class_property_add_uint32_ptr(oc, "xspi3-size",
                                          offsetof(STM32N6MachineState,
                                                   xspi_size[2]),
+                                         OBJ_PROP_FLAG_READWRITE);
+    object_class_property_add_uint32_ptr(oc, "boot-base",
+                                         offsetof(STM32N6MachineState,
+                                                  boot_base),
                                          OBJ_PROP_FLAG_READWRITE);
 }
 

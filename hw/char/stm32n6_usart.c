@@ -64,6 +64,8 @@ REG32(ISR, 0x1C)
     FIELD(ISR, RXNE, 5, 1)   /* Read data register not empty */
     FIELD(ISR, TC, 6, 1)     /* Transmission complete */
     FIELD(ISR, TXE, 7, 1)    /* Transmit data register empty */
+    FIELD(ISR, TEACK, 21, 1) /* Transmitter enable acknowledge */
+    FIELD(ISR, REACK, 22, 1) /* Receiver enable acknowledge */
     FIELD(ISR, TCBGT, 25, 1) /* Transmission complete before guard time */
 /* USART_ICR: 0x20 per stm32n657xx.h */
 REG32(ICR, 0x20)
@@ -229,8 +231,16 @@ static void stm32n6_usart_write(void *opaque, hwaddr addr,
     switch (addr) {
     case A_CR1:
         s->cr1 = value;
-        if ((value & R_CR1_UE_MASK) && (value & R_CR1_RE_MASK)) {
-            qemu_chr_fe_accept_input(&s->chr);
+        /* Enable acknowledges are purely combinational on this part. */
+        s->isr &= ~(R_ISR_TEACK_MASK | R_ISR_REACK_MASK);
+        if (value & R_CR1_UE_MASK) {
+            if (value & R_CR1_TE_MASK) {
+                s->isr |= R_ISR_TEACK_MASK;
+            }
+            if (value & R_CR1_RE_MASK) {
+                s->isr |= R_ISR_REACK_MASK;
+                qemu_chr_fe_accept_input(&s->chr);
+            }
         }
         stm32n6_usart_update_irq(s);
         return;
