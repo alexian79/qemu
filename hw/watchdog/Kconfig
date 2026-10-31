@@ -28,3 +28,11 @@ config WDT_SBSA
 config ALLWINNER_WDT
     bool
     select PTIMER
+
+config STM32N6_IWDG
+    bool
+    select PTIMER
+
+config STM32N6_WWDG
+    bool
+    select PTIMER

@@ -32,6 +32,11 @@ struct STM32N6MachineState {
     DeviceState *gpio[NUM_N6_GPIOS];
     char *cdc_socket;
     char *gpio_input_file;
+    /*
+     * pwm="A0:TIM2:1,B1:TIM5:2" routes OC channel waveforms onto GPIO
+     * pads (AF-mode IDR reads the channel); parsed at machine init.
+     */
+    char *pwm_route;
     uint32_t xspi_size[3];
 };
 

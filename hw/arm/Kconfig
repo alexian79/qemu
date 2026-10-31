@@ -103,6 +103,10 @@ config STM32N6
     select STM32N6_PWR
     select STM32N6_RCC
     select STM32N6_UDC
+    select STM32N6_TIM
+    select STM32N6_LPTIM
+    select STM32N6_IWDG
+    select STM32N6_WWDG
     select USB_DWC2
     select STM32N6_USBPHYC
 

@@ -9,7 +9,10 @@
  * aliased at 0x00000000 for the non-secure view).
  *
  * Modeled devices: USARTs (console on USART1), GPIO ports A-H,
- * HPDMA1/GPDMA1. Other peripherals respond as unimplemented devices.
+ * HPDMA1/GPDMA1, TIMx timers (TIM1-18, classic ST IP), LPTIM1-5,
+ * IWDG/WWDG watchdogs, XSPI1-3, CSI, PWR, RCC, USB1 device controller
+ * (+ CDC host proxy). Other peripherals respond as unimplemented
+ * devices.
  *
  * Machine property:
  *   gpio-input-file="path"  lines "PORT PIN VALUE" (e.g. "A 3 1")
@@ -17,6 +20,8 @@
  *   cdc-socket="SPEC"   bridge the USB1 CDC gadget to a chardev via an
  *   in-QEMU CDC host proxy: ":PORT" (TCP server on lo), "chr:ID"
  *   (existing -chardev), or any comma-free qemu_chr_new spec.
+ *   pwm="A0:TIM2:1,B1:TIM5:2" routes timer OC channel waveforms onto
+ *   GPIO pads (AF-mode IDR reads the channel); parsed at machine init.
  *
  * See the COPYING file in the top-level directory.
  */
@@ -30,6 +35,10 @@
 #include "hw/char/stm32n6_usart.h"
 #include "hw/core/irq.h"
 #include "hw/dma/stm32n6_dma.h"
+#include "hw/timer/stm32n6_tim.h"
+#include "hw/timer/stm32n6_lptim.h"
+#include "hw/watchdog/stm32n6_iwdg.h"
+#include "hw/watchdog/stm32n6_wwdg.h"
 #include "hw/gpio/stm32n6_gpio.h"
 #include "hw/misc/stm32n6_csi.h"
 #include "hw/misc/stm32n6_pwr.h"
@@ -145,6 +154,11 @@ static const struct GpioMap {
 #define N6_CSI_IRQ      47
 #define N6_XSPI_IRQ     170  /* xspi1..3 -> 170..172 */
 
+#define N6_IWDG_BASE    0x46004800
+#define N6_IWDG_IRQ     18   /* early wakeup interrupt */
+#define N6_WWDG_BASE    0x40002C00
+#define N6_WWDG_IRQ     19
+
 static const struct XspiMap {
     hwaddr regs_base;  /* non-secure register block */
     hwaddr mem_base;   /* memory-mapped aperture */
@@ -200,6 +214,169 @@ static void stm32n6_apply_gpio_inputs(STM32N6MachineState *s)
     }
     g_strfreev(lines);
     g_free(contents);
+}
+
+/*
+ * Timer subsystem per CMSIS stm32n657xx.h: the classic-ST-IP TIMx bank
+ * (TIM1/TIM8 advanced-control with BRK/UP/TRG_COM/CC vectors, TIM2/TIM5
+ * with 32-bit counters, TIM6/TIM7 basic with no channels) plus the five
+ * LPTIMs and the two watchdogs. Kernel clock defaults (see the device
+ * properties) can be overridden with -global stm32n6-tim.clk-hz=N,
+ * -global stm32n6-lptim.clk-hz=N, -global stm32n6-iwdg.lsi-hz=N,
+ * -global stm32n6-wwdg.clk-hz=N.
+ */
+typedef struct N6TimInfo {
+    const char *name;   /* QOM leaf name fragment, also pwm= lookup */
+    hwaddr base;        /* non-secure register block */
+    uint8_t irq;        /* global vector; advanced: BRK vector */
+    uint8_t channels;
+    bool advanced;      /* 4 consecutive vectors BRK UP TRG_COM CC */
+    bool wide32;
+} N6TimInfo;
+
+static const N6TimInfo n6_tims[] = {
+    { "tim1",  0x42000000, 112, 4, true,  false },
+    { "tim2",  0x40000000, 116, 4, false, true  },
+    { "tim3",  0x40000400, 117, 4, false, false },
+    { "tim4",  0x40000800, 118, 4, false, false },
+    { "tim5",  0x40000c00, 119, 4, false, true  },
+    { "tim6",  0x40001000, 120, 0, false, false },
+    { "tim7",  0x40001400, 121, 0, false, false },
+    { "tim8",  0x42000400, 122, 4, true,  false },
+    { "tim9",  0x42004c00, 126, 2, false, false },
+    { "tim10", 0x40003000, 127, 1, false, false },
+    { "tim11", 0x40003400, 128, 1, false, false },
+    { "tim12", 0x40001800, 129, 2, false, false },
+    { "tim13", 0x40001c00, 130, 1, false, false },
+    { "tim14", 0x40002000, 131, 1, false, false },
+    { "tim15", 0x42004000, 132, 2, false, false },
+    { "tim16", 0x42004400, 133, 1, false, false },
+    { "tim17", 0x42004800, 134, 1, false, false },
+    { "tim18", 0x42003c00, 135, 4, false, false },
+};
+
+typedef struct N6LptimInfo {
+    const char *name;
+    hwaddr base;
+    uint8_t irq;
+} N6LptimInfo;
+
+static const N6LptimInfo n6_lptims[] = {
+    { "lptim1", 0x40002400, 136 },
+    { "lptim2", 0x46002400, 137 },
+    { "lptim3", 0x46002800, 138 },
+    { "lptim4", 0x46002c00, 139 },
+    { "lptim5", 0x46003000, 140 },
+};
+
+static DeviceState *create_tim(STM32N6MachineState *s, const N6TimInfo *t)
+{
+    DeviceState *dev = qdev_new(TYPE_STM32N6_TIM);
+    g_autofree char *name = g_strdup_printf("stm32n6.%s", t->name);
+    SysBusDevice *sbd;
+
+    qdev_prop_set_uint8(dev, "channels", t->channels);
+    qdev_prop_set_bit(dev, "advanced", t->advanced);
+    qdev_prop_set_bit(dev, "wide32", t->wide32);
+    sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
+    sbd = SYS_BUS_DEVICE(dev);
+    sysbus_mmio_map(sbd, 0, t->base);
+    map_secure_alias(s, name, sysbus_mmio_get_region(sbd, 0), t->base);
+    for (int i = 0; i < (t->advanced ? 4 : 1); i++) {
+        qdev_connect_gpio_out_named(dev, "irq", i,
+                                    qdev_get_gpio_in(DEVICE(&s->armv7m),
+                                                     t->irq + i));
+    }
+    return dev;
+}
+
+static void create_lptim(STM32N6MachineState *s, int i)
+{
+    const N6LptimInfo *l = &n6_lptims[i];
+    DeviceState *dev = qdev_new(TYPE_STM32N6_LPTIM);
+    g_autofree char *name = g_strdup_printf("stm32n6.%s", l->name);
+    SysBusDevice *sbd;
+
+    sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
+    sbd = SYS_BUS_DEVICE(dev);
+    sysbus_mmio_map(sbd, 0, l->base);
+    map_secure_alias(s, name, sysbus_mmio_get_region(sbd, 0), l->base);
+    qdev_connect_gpio_out_named(dev, "irq", 0,
+                                qdev_get_gpio_in(DEVICE(&s->armv7m),
+                                                 l->irq));
+}
+
+static void create_watchdogs(STM32N6MachineState *s)
+{
+    DeviceState *iwdg = qdev_new(TYPE_STM32N6_IWDG);
+    DeviceState *wwdg = qdev_new(TYPE_STM32N6_WWDG);
+    SysBusDevice *sbd;
+
+    sysbus_realize_and_unref(SYS_BUS_DEVICE(iwdg), &error_fatal);
+    sbd = SYS_BUS_DEVICE(iwdg);
+    sysbus_mmio_map(sbd, 0, N6_IWDG_BASE);
+    map_secure_alias(s, "stm32n6.iwdg", sysbus_mmio_get_region(sbd, 0),
+                     N6_IWDG_BASE);
+    qdev_connect_gpio_out_named(iwdg, "irq", 0,
+                                qdev_get_gpio_in(DEVICE(&s->armv7m),
+                                                 N6_IWDG_IRQ));
+
+    sysbus_realize_and_unref(SYS_BUS_DEVICE(wwdg), &error_fatal);
+    sbd = SYS_BUS_DEVICE(wwdg);
+    sysbus_mmio_map(sbd, 0, N6_WWDG_BASE);
+    map_secure_alias(s, "stm32n6.wwdg", sysbus_mmio_get_region(sbd, 0),
+                     N6_WWDG_BASE);
+    qdev_connect_gpio_out_named(wwdg, "irq", 0,
+                                qdev_get_gpio_in(DEVICE(&s->armv7m),
+                                                 N6_WWDG_IRQ));
+}
+
+/*
+ * pwm="A0:TIM2:1,B1:TIM5:2" routes timer output-compare channel pads to
+ * GPIO input lines so the pin (in AF mode) mirrors the channel waveform
+ * in IDR. Channels beyond an instance's channel count are refused.
+ */
+static void stm32n6_route_pwm(STM32N6MachineState *s, DeviceState **tim_dev)
+{
+    g_auto(GStrv) entries = NULL;
+
+    if (!s->pwm_route) {
+        return;
+    }
+    entries = g_strsplit(s->pwm_route, ",", -1);
+    for (int i = 0; entries[i]; i++) {
+        char portch;
+        int pin, ch, port, t;
+
+        if (sscanf(entries[i], " %c%d : %*[^:]: %d", &portch, &pin, &ch)
+            != 3) {
+            error_report("stm32n6: bad pwm route '%s'", entries[i]);
+            continue;
+        }
+        port = g_ascii_toupper(portch) - 'A';
+        if (port < 0 || port >= NUM_N6_GPIOS || pin < 0 || pin > 15 ||
+            ch < 1 || ch > 4) {
+            error_report("stm32n6: bad pwm route '%s'", entries[i]);
+            continue;
+        }
+        for (t = 0; t < ARRAY_SIZE(n6_tims); t++) {
+            const char *colon = strchr(entries[i], ':');
+            const char *start = colon + 1;
+            const char *end = strchr(start, ':');
+
+            if (end - start == (ptrdiff_t)strlen(n6_tims[t].name) &&
+                !g_ascii_strncasecmp(start, n6_tims[t].name, end - start)) {
+                break;
+            }
+        }
+        if (t == ARRAY_SIZE(n6_tims) || ch > n6_tims[t].channels) {
+            error_report("stm32n6: pwm route '%s': unknown timer or "
+                         "channel", entries[i]);
+            continue;
+        }
+        qdev_connect_gpio_out_named(tim_dev[t], "ch", ch - 1,
+                                    qdev_get_gpio_in(s->gpio[port], pin));
+    }
 }
 
 static DeviceState *create_usart(STM32N6MachineState *s,
@@ -491,6 +668,18 @@ static void stm32n6_machine_init(MachineState *machine)
     create_pwr(s);
     create_rcc(s);
     {
+        DeviceState *tim_dev[ARRAY_SIZE(n6_tims)];
+
+        for (int i = 0; i < ARRAY_SIZE(n6_tims); i++) {
+            tim_dev[i] = create_tim(s, &n6_tims[i]);
+        }
+        for (int i = 0; i < ARRAY_SIZE(n6_lptims); i++) {
+            create_lptim(s, i);
+        }
+        create_watchdogs(s);
+        stm32n6_route_pwm(s, tim_dev);
+    }
+    {
         /* With cdc-socket the proxy is the host; no DWC2 controller. */
         BusState *host_bus = s->cdc_socket ? NULL : create_usb_host(s);
 
@@ -539,6 +728,22 @@ static void stm32n6_set_cdc_socket(Object *obj, const char *value,
     s->cdc_socket = g_strdup(value);
 }
 
+static char *stm32n6_get_pwm_route(Object *obj, Error **errp)
+{
+    STM32N6MachineState *s = STM32N6_MACHINE(obj);
+
+    return g_strdup(s->pwm_route);
+}
+
+static void stm32n6_set_pwm_route(Object *obj, const char *value,
+                                  Error **errp)
+{
+    STM32N6MachineState *s = STM32N6_MACHINE(obj);
+
+    g_free(s->pwm_route);
+    s->pwm_route = g_strdup(value);
+}
+
 static void stm32n6_machine_class_init(ObjectClass *oc, const void *data)
 {
     MachineClass *mc = MACHINE_CLASS(oc);
@@ -554,6 +759,9 @@ static void stm32n6_machine_class_init(ObjectClass *oc, const void *data)
     object_class_property_add_str(oc, "cdc-socket",
                                   stm32n6_get_cdc_socket,
                                   stm32n6_set_cdc_socket);
+    object_class_property_add_str(oc, "pwm",
+                                  stm32n6_get_pwm_route,
+                                  stm32n6_set_pwm_route);
     object_class_property_add_uint32_ptr(oc, "xspi1-size",
                                          offsetof(STM32N6MachineState,
                                                   xspi_size[0]),

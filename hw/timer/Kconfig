@@ -78,3 +78,11 @@ config AVR_TIMER16
 
 config HEX_QTIMER
     bool
+
+config STM32N6_TIM
+    bool
+    select PTIMER
+
+config STM32N6_LPTIM
+    bool
+    select PTIMER

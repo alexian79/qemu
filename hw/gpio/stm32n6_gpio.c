@@ -17,10 +17,13 @@
  * the pin configuration and the delay/advanced-configuration registers
  * shape the pin timing: none of that is modelled here.
  *
- * Pins configured in input mode (MODER = 0b00) read their level from the
- * device anonymous input GPIO line of the same index; the other pins read
- * back the ODR bit. Every ODR change (ODR or BSRR write) is propagated to
- * the device anonymous output GPIO line of the same index.
+ * Pins configured in input (MODER = 0b00) or alternate-function
+ * (MODER = 0b10) mode read their pad level from the device anonymous
+ * input GPIO line of the same index (on real hardware the input
+ * monitor is connected in every mode, but output-mode pins are
+ * modelled from ODR); the other pins read back the ODR bit. Every ODR
+ * change (ODR or BSRR write) is propagated to the device anonymous
+ * output GPIO line of the same index.
  */
 
 #include "qemu/osdep.h"
@@ -55,24 +58,31 @@
 /* the port drives/reads 16 pins: bits 16..31 of the port registers are reserved */
 #define PINS_MASK       0xFFFF
 
-/* MODER pin mode field value for input mode */
+/* MODER pin mode field values for input and alternate function mode */
 #define PIN_MODE_INPUT  0x0
+#define PIN_MODE_AF     0x2
 
-static bool pin_is_input(Stm32n6GpioState *s, unsigned pin)
+static bool pin_reads_pad(Stm32n6GpioState *s, unsigned pin)
 {
-    return extract32(s->moder, 2 * pin, 2) == PIN_MODE_INPUT;
+    switch (extract32(s->moder, 2 * pin, 2)) {
+    case PIN_MODE_INPUT:
+    case PIN_MODE_AF:
+        return true;
+    default:
+        return false;
+    }
 }
 
 /*
- * Recompute IDR: pins in input mode take the level of the corresponding
- * input line, the other pins read back their ODR bit.
+ * Recompute IDR: pins in input or AF mode take the level of the
+ * corresponding input line, the other pins read back their ODR bit.
  */
 static void update_gpio_idr(Stm32n6GpioState *s)
 {
     uint32_t idr = 0;
 
     for (int i = 0; i < STM32N6_GPIO_NUM_PINS; i++) {
-        if (pin_is_input(s, i)) {
+        if (pin_reads_pad(s, i)) {
             if (extract32(s->input_level, i, 1)) {
                 idr |= (1 << i);
             }
