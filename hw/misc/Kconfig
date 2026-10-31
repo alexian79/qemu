@@ -313,6 +313,9 @@ config STM32N6_CSI
 config STM32N6_PWR
     bool
 
+config PWM_MOTOR
+    bool
+
 config STM32N6_RCC
     bool
 
