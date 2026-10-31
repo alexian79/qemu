@@ -93,6 +93,11 @@ OBJECT_DECLARE_SIMPLE_TYPE(PwmMotorState, PWM_MOTOR)
  * @quarter: slot-grid index of the anchor (channel phases are k mod 4)
  * @omega_inf: asymptotic angular speed under the current inputs
  * @pwm_level: last level seen on the "pwm" input
+ * @duty_avg: exponentially smoothed pwm level (drive duty applied
+ *     to the rotor; tracks a PWM square wave, equals a static level)
+ * @duty_ns: virtual time of the last duty averaging update
+ * @armed_ns: deadline of the armed quarter-crossing timer
+ *     (INT64_MIN when disarmed)
  * @dir_level: last level seen on the "dir" input
  * @en_level: last level seen on the "en" input
  * @a_level: last level emitted on channel A
@@ -134,6 +139,9 @@ struct PwmMotorState {
     double omega_inf;
 
     bool pwm_level;
+    double duty_avg;
+    int64_t duty_ns;
+    int64_t armed_ns;
     bool dir_level;
     bool en_level;
     bool a_level;

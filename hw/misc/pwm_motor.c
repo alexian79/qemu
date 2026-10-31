@@ -38,6 +38,28 @@ static inline double pwm_motor_quarter(const PwmMotorState *s)
 }
 
 /*
+ * Duty averaging time constant: far above any sensible PWM period,
+ * far below the mechanical time constant, so a PWM square wave on
+ * the "pwm" line averages to its duty for the rotor while a static
+ * level passes through with only a short soft-start.
+ */
+#define PWM_MOTOR_DUTY_TAU_NS (5 * SCALE_MS)
+
+/* Advance the exponentially smoothed pwm level to `now`. */
+static void pwm_motor_duty_update(PwmMotorState *s, int64_t now)
+{
+    double dt = (double) (now - s->duty_ns) / 1e9;
+
+    if (dt > 0.0) {
+        double alpha = 1.0 - exp(-dt / (PWM_MOTOR_DUTY_TAU_NS / 1e9));
+        double level = s->pwm_level ? 1.0 : 0.0;
+
+        s->duty_avg += (level - s->duty_avg) * alpha;
+        s->duty_ns = now;
+    }
+}
+
+/*
  * Signed asymptotic speed for the present drive state: the panel's
  * duty/dir/en win over the GPIO inputs while panel manual mode is on;
  * panel "load" is a per-cent droop of the applied bus voltage.
@@ -54,8 +76,8 @@ static double pwm_motor_omega_inf(const PwmMotorState *s)
                 v = -v;
             }
         }
-    } else if (s->en_level && s->pwm_level) {
-        v = (double) s->vbus_mv / 1e3;
+    } else if (s->en_level && s->duty_avg > 0.0) {
+        v = (double) s->vbus_mv / 1e3 * s->duty_avg;
         if (!s->dir_level) {
             v = -v;
         }
@@ -87,6 +109,7 @@ static void pwm_motor_measure_tick(PwmMotorState *s)
 {
     int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
 
+    pwm_motor_duty_update(s, now);
     if (pwm_motor_drive_on(s)) {
         s->on_ns += now - s->meas_ns;
     }
@@ -122,7 +145,7 @@ static uint32_t pwm_motor_isen_code(const PwmMotorState *s)
     double i;
 
     if (pwm_motor_drive_on(s)) {
-        duty = s->panel_manual ? s->panel_duty / 100.0 : 1.0;
+        duty = s->panel_manual ? s->panel_duty / 100.0 : s->duty_avg;
         load = s->panel_manual ? s->panel_load / 100.0 : 0.0;
     }
     slip = duty;
@@ -138,10 +161,16 @@ static uint32_t pwm_motor_isen_code(const PwmMotorState *s)
     return (uint32_t) (i * 65535.0 + 0.5);
 }
 
+static void pwm_motor_reanchor(PwmMotorState *s);
+
 /*
- * The rotor accelerates continuously between drive events, so the
- * sense line is re-sampled every millisecond while it can still move:
- * a running drive, or a line that has not yet relaxed to zero.
+ * The rotor accelerates continuously between drive events -- and the
+ * inputs can change without producing any edge at all (a PWM duty of
+ * 100 % leaves the line static), so while the drive can still do
+ * anything a 1 ms heartbeat runs the full state advance: evolve the
+ * rotor, adopt the current duty as asymptote, land crossings, and
+ * re-sample the sense line. It goes quiet once undriven and relaxed
+ * to zero.
  */
 static void pwm_motor_emit_isen(PwmMotorState *s, uint32_t code)
 {
@@ -155,23 +184,19 @@ static void pwm_motor_emit_isen(PwmMotorState *s, uint32_t code)
 
 static void pwm_motor_isen_tick(void *opaque)
 {
-    PwmMotorState *s = opaque;
-    uint32_t code = pwm_motor_isen_code(s);
-
-    if ((int64_t) code != s->isen_last) {
-        pwm_motor_emit_isen(s, code);
-    }
-    if (pwm_motor_drive_on(s) || code != 0) {
-        timer_mod(s->isen_timer,
-                  qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + SCALE_MS);
-    }
+    pwm_motor_reanchor(opaque);
 }
 
 static void pwm_motor_update_isen(PwmMotorState *s)
 {
-    pwm_motor_emit_isen(s, pwm_motor_isen_code(s));
-    timer_mod(s->isen_timer,
-              qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + SCALE_MS);
+    uint32_t code = pwm_motor_isen_code(s);
+
+    pwm_motor_emit_isen(s, code);
+    if (pwm_motor_drive_on(s) || code != 0 ||
+        (s->en_level && s->duty_avg > 1e-3)) {
+        timer_mod(s->isen_timer,
+                  qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + SCALE_MS);
+    }
 }
 
 /* Closed-form rotor angle dt >= 0 seconds past the anchor. */
@@ -184,25 +209,21 @@ static double pwm_motor_theta_at(const PwmMotorState *s, double dt)
            (s->omega0 - s->omega_inf) * tau * (1.0 - e);
 }
 
-/*
- * Re-anchor the closed form at the current virtual instant: evaluate
- * speed and angle now, then adopt them as the new initial condition
- * under the (possibly new) asymptotic speed.
- */
-static void pwm_motor_reanchor(PwmMotorState *s)
+/* Direction of travel: the anchored speed when it is moving, the
+ * asymptotic speed otherwise. */
+static int pwm_motor_direction(const PwmMotorState *s)
 {
-    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
-    double dt = (double) (now - s->anchor_ns) / 1e9;
-
-    if (dt > 0.0) {
-        double e = exp(-dt / pwm_motor_tau(s));
-
-        s->theta0 = pwm_motor_theta_at(s, dt);
-        s->omega0 = s->omega_inf + (s->omega0 - s->omega_inf) * e;
-        s->anchor_ns = now;
+    if (s->omega0 != 0.0) {
+        return s->omega0 > 0 ? 1 : -1;
     }
-    s->omega_inf = pwm_motor_omega_inf(s);
-    pwm_motor_update_isen(s);
+    return s->omega_inf > 0 ? 1 : -1;
+}
+
+/* Drop the armed crossing deadline. */
+static void pwm_motor_disarm(PwmMotorState *s)
+{
+    timer_del(s->timer);
+    s->armed_ns = INT64_MIN;
 }
 
 /*
@@ -280,67 +301,109 @@ static bool pwm_motor_cross_time(const PwmMotorState *s, double target,
     return true;
 }
 
-/* Arm the timer for the next quarter-slot crossing, if one exists. */
-static void pwm_motor_schedule(PwmMotorState *s)
+/*
+ * Land the wheel on the slot grid at virtual time `at`: evaluate the
+ * speed to that instant, step the slot-grid index one place in the
+ * direction of travel and snap the angle back onto the grid, so edge
+ * times never accumulate error. The wheel has no absolute origin, so
+ * the quarter index is folded by whole quadrature phases (a multiple
+ * of four) to keep the theta0 magnitude -- and with it the double
+ * resolution -- bounded.
+ */
+static void pwm_motor_land(PwmMotorState *s, int64_t at)
 {
-    int direction;
-    double dt;
+    double dt = (double) (at - s->anchor_ns) / 1e9;
 
-    if (s->omega0 == 0.0 && s->omega_inf == 0.0) {
-        timer_del(s->timer);
-        return;
-    }
-    direction = s->omega0 != 0.0 ? (s->omega0 > 0 ? 1 : -1)
-                                 : (s->omega_inf > 0 ? 1 : -1);
-
-    if (!pwm_motor_cross_time(s, direction * pwm_motor_quarter(s), &dt) ||
-        dt > 9e9) {
-        /* unreachable, or beyond any useful scheduling horizon */
-        timer_del(s->timer);
-        return;
-    }
-    timer_mod(s->timer,
-              MAX(s->anchor_ns + (int64_t)(dt * 1e9) + 1,
-                  qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + 1));
-}
-
-static void pwm_motor_tick(void *opaque)
-{
-    PwmMotorState *s = opaque;
-    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
-    double dt = (double) (now - s->anchor_ns) / 1e9;
-
-    /*
-     * land on the crossing: evaluate, then snap the anchor back onto
-     * the slot grid so edge times never accumulate error
-     */
-    s->theta0 = pwm_motor_theta_at(s, dt);
     s->omega0 = s->omega_inf +
                 (s->omega0 - s->omega_inf) * exp(-dt / pwm_motor_tau(s));
-    s->anchor_ns = now;
-
-    if (s->omega0 >= 0.0) {
-        s->quarter++;
-    } else {
-        s->quarter--;
-    }
+    s->anchor_ns = at;
+    s->quarter += pwm_motor_direction(s);
     s->theta0 = (double)s->quarter * pwm_motor_quarter(s);
-
-    /*
-     * The wheel has no absolute origin, so fold the quarter index by a
-     * whole number of quadrature phases (a multiple of four) to keep
-     * the theta0 magnitude -- and with it the double resolution --
-     * bounded.
-     */
     if (s->quarter > (int64_t)8 * s->slots * 1000000) {
         s->quarter -= (int64_t)4 * s->slots * 1000000;
     } else if (s->quarter < -(int64_t)8 * s->slots * 1000000) {
         s->quarter += (int64_t)4 * s->slots * 1000000;
     }
-
     pwm_motor_emit(s);
-    pwm_motor_schedule(s);
+}
+
+/*
+ * Arm the timer for the next quarter-slot crossing, if one exists.
+ * The closed form is exact, so re-arming from a re-anchor between
+ * arming and expiry reproduces the same deadline: a fast PWM square
+ * wave re-arms the crossing on every edge without ever pushing it
+ * away. If theta0 has already slipped past the next grid point (a
+ * delayed crossing callback overtaken by input events), that
+ * crossing is landed immediately and the search continues for the
+ * one ahead.
+ */
+static void pwm_motor_arm(PwmMotorState *s)
+{
+    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+    int direction;
+    double dt;
+    double target;
+
+    for (;;) {
+        if (s->omega0 == 0.0 && s->omega_inf == 0.0) {
+            pwm_motor_disarm(s);
+            return;
+        }
+        direction = pwm_motor_direction(s);
+        target = ((double)s->quarter + direction) * pwm_motor_quarter(s)
+                 - s->theta0;
+        if (direction > 0 ? target < 0.0 : target > 0.0) {
+            pwm_motor_land(s, now);
+            continue;
+        }
+        if (!pwm_motor_cross_time(s, target, &dt)) {
+            /* asymptotic travel never reaches the next slot */
+            pwm_motor_disarm(s);
+            return;
+        }
+
+        s->armed_ns = s->anchor_ns + (int64_t)(dt * 1e9);
+        if (s->armed_ns <= now) {
+            s->armed_ns = now + 1;
+        }
+        timer_mod(s->timer, s->armed_ns);
+        return;
+    }
+}
+
+/*
+ * Bring the rotor state up to date at the current instant: land every
+ * crossing whose deadline expired while the callback was delayed,
+ * evolve the closed form to now, adopt the (possibly new) asymptotic
+ * speed and re-arm. This is the single state-advance entry point:
+ * input handlers and the crossing timer both funnel through it.
+ */
+static void pwm_motor_reanchor(PwmMotorState *s)
+{
+    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+    double dt;
+
+    pwm_motor_duty_update(s, now);
+    while (s->armed_ns != INT64_MIN && s->armed_ns <= now) {
+        pwm_motor_land(s, s->armed_ns);
+        pwm_motor_arm(s);
+    }
+    dt = (double) (now - s->anchor_ns) / 1e9;
+    if (dt > 0.0) {
+        double e = exp(-dt / pwm_motor_tau(s));
+
+        s->theta0 = pwm_motor_theta_at(s, dt);
+        s->omega0 = s->omega_inf + (s->omega0 - s->omega_inf) * e;
+        s->anchor_ns = now;
+    }
+    s->omega_inf = pwm_motor_omega_inf(s);
+    pwm_motor_arm(s);
     pwm_motor_update_isen(s);
+}
+
+static void pwm_motor_tick(void *opaque)
+{
+    pwm_motor_reanchor(opaque);
 }
 
 /*
@@ -358,7 +421,6 @@ static void pwm_motor_pwm_input(void *opaque, int n, int level)
     pwm_motor_measure_tick(s);
     s->pwm_level = (bool)level;
     pwm_motor_reanchor(s);
-    pwm_motor_schedule(s);
 }
 
 static void pwm_motor_dir_input(void *opaque, int n, int level)
@@ -371,7 +433,6 @@ static void pwm_motor_dir_input(void *opaque, int n, int level)
     pwm_motor_measure_tick(s);
     s->dir_level = (bool)level;
     pwm_motor_reanchor(s);
-    pwm_motor_schedule(s);
 }
 
 static void pwm_motor_en_input(void *opaque, int n, int level)
@@ -384,7 +445,6 @@ static void pwm_motor_en_input(void *opaque, int n, int level)
     pwm_motor_measure_tick(s);
     s->en_level = (bool)level;
     pwm_motor_reanchor(s);
-    pwm_motor_schedule(s);
 }
 
 /*
@@ -497,7 +557,6 @@ static void pwm_motor_handle_line(PwmMotorState *s, const char *line)
     s->panel_duty = pwm_motor_qclamp(q, "duty", s->panel_duty);
     s->panel_load = pwm_motor_qclamp(q, "load", s->panel_load);
     pwm_motor_reanchor(s);
-    pwm_motor_schedule(s);
 }
 
 static int pwm_motor_chr_can_read(void *opaque)
@@ -534,7 +593,6 @@ static void pwm_motor_chr_event(void *opaque, QEMUChrEvent event)
             pwm_motor_measure_tick(s);
             s->panel_manual = false;
             pwm_motor_reanchor(s);
-            pwm_motor_schedule(s);
         }
         break;
     default:
@@ -546,7 +604,7 @@ static void pwm_motor_reset(DeviceState *dev)
 {
     PwmMotorState *s = PWM_MOTOR(dev);
 
-    timer_del(s->timer);
+    pwm_motor_disarm(s);
     timer_del(s->isen_timer);
     s->isen_last = -1;
     s->anchor_ns = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
@@ -565,9 +623,11 @@ static void pwm_motor_reset(DeviceState *dev)
     s->win_a = 0;
     s->win_b = 0;
     s->meas_ns = s->win_ns = s->anchor_ns;
+    s->duty_avg = 0.0;
+    s->duty_ns = s->anchor_ns;
     qemu_set_irq(s->tach[0], 0);
     qemu_set_irq(s->tach[1], 0);
-    pwm_motor_schedule(s);
+    pwm_motor_arm(s);
     pwm_motor_update_isen(s);
 }
 
@@ -652,8 +712,8 @@ static int pwm_motor_post_load(void *opaque, int version_id)
 
 static const VMStateDescription vmstate_pwm_motor = {
     .name = "pwm-motor",
-    .version_id = 1,
-    .minimum_version_id = 1,
+    .version_id = 2,
+    .minimum_version_id = 2,
     .post_load = pwm_motor_post_load,
     .fields = (const VMStateField[]) {
         VMSTATE_INT64(anchor_ns, PwmMotorState),
@@ -679,6 +739,9 @@ static const VMStateDescription vmstate_pwm_motor = {
         VMSTATE_INT64(on_ns, PwmMotorState),
         VMSTATE_UINT64(win_a, PwmMotorState),
         VMSTATE_UINT64(win_b, PwmMotorState),
+        VMSTATE_DOUBLE(duty_avg, PwmMotorState),
+        VMSTATE_INT64(duty_ns, PwmMotorState),
+        VMSTATE_INT64(armed_ns, PwmMotorState),
         VMSTATE_END_OF_LIST()
     }
 };
