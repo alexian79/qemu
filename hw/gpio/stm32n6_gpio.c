@@ -11,19 +11,19 @@
  * The register layout is taken from the STMicroelectronics CMSIS device
  * header Include/stm32n657xx.h (GPIO_TypeDef).
  *
- * This is a "not bit-exact" model: only MODER, IDR, ODR and BSRR carry
- * behaviour, every other register simply stores what the guest wrote.
- * In particular, the real hardware BRR also clears ODR bits, LCKR locks
- * the pin configuration and the delay/advanced-configuration registers
- * shape the pin timing: none of that is modelled here.
+ * This is a "not bit-exact" model: only MODER, IDR, ODR, BSRR and BRR
+ * carry behaviour, every other register simply stores what the guest
+ * wrote. LCKR locks the pin configuration and the delay/advanced
+ * configuration registers shape the pin timing: none of that is
+ * modelled here.
  *
  * Pins configured in input (MODER = 0b00) or alternate-function
  * (MODER = 0b10) mode read their pad level from the device anonymous
  * input GPIO line of the same index (on real hardware the input
  * monitor is connected in every mode, but output-mode pins are
  * modelled from ODR); the other pins read back the ODR bit. Every ODR
- * change (ODR or BSRR write) is propagated to the device anonymous
- * output GPIO line of the same index.
+ * change (ODR, BSRR or BRR write) is propagated to the device
+ * anonymous output GPIO line of the same index.
  */
 
 #include "qemu/osdep.h"
@@ -216,10 +216,9 @@ static void stm32n6_gpio_write(void *opaque, hwaddr addr,
         s->afrh = value;
         return;
     case GPIO_BRR:
-        qemu_log_mask(LOG_UNIMP,
-                      "%s: GPIO->BRR doesn't clear the output data\n",
-                      __func__);
+        /* N6 BRR actively clears the ODR bits (unlike F-series) */
         s->brr = value & PINS_MASK;
+        set_gpio_odr(s, s->odr & ~s->brr);
         return;
     case GPIO_SECCFGR:
         s->seccfgr = value & PINS_MASK;
