@@ -17,6 +17,14 @@
  *           the A edges; reversing "dir" flips the phase order, so a
  *           quadrature-capable input stage can tell the directions
  *           apart
+
+ * Outputs (named "isen", two identical taps, in addition to "tach"):
+ *   isen    16-bit unsigned analog code of one current-sense model,
+ *           duplicated on both lines (friction share + load share +
+ *           slip-proportional drive current, clamped to full scale,
+ *           0 when not driven). Wired by the machine to the ADC1 and
+ *           ADC2 input channel 0.
+ *
  *
  * Physics: between input changes the applied voltage V is piecewise
  * constant and the speed follows the first-order law
@@ -63,6 +71,9 @@
 /* number of tach wheel outputs: channel A and channel B */
 #define PWM_MOTOR_TACH_LINES 2
 
+/* identical current-sense taps: one per ADC instance */
+#define PWM_MOTOR_ISEN_LINES 2
+
 OBJECT_DECLARE_SIMPLE_TYPE(PwmMotorState, PWM_MOTOR)
 
 /**
@@ -70,6 +81,7 @@ OBJECT_DECLARE_SIMPLE_TYPE(PwmMotorState, PWM_MOTOR)
  *
  * @qdev: parent device
  * @tach: tach wheel quadrature outputs: index 0 = A, index 1 = B
+ * @isen: current-sense analog outputs, identical taps (16-bit code)
  * @timer: armed for the next quarter-slot crossing (or deleted)
  * @vbus_mv: bus voltage in millivolts
  * @rpm_per_volt: no-load speed slope of the first-order model
@@ -105,6 +117,9 @@ struct PwmMotorState {
     DeviceState qdev;
 
     qemu_irq tach[PWM_MOTOR_TACH_LINES];
+    qemu_irq isen[PWM_MOTOR_ISEN_LINES];
+    QEMUTimer *isen_timer;
+    int64_t isen_last;
     QEMUTimer *timer;
 
     uint32_t vbus_mv;

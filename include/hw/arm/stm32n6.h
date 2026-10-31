@@ -51,6 +51,12 @@ struct STM32N6MachineState {
      * spec. JSON telemetry out, control commands in.
      */
     char *motor_panel;
+
+    /*
+     * ADC1 and ADC2 instances (created unconditionally at machine
+     * init); the motor current-sense line feeds channel 0 of both.
+     */
+    DeviceState *adc[2];
     uint32_t xspi_size[3];
 };
 

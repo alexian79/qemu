@@ -93,6 +93,87 @@ static void pwm_motor_measure_tick(PwmMotorState *s)
     s->meas_ns = now;
 }
 
+/* Rotor speed evaluated from the anchor at the current instant. */
+static double pwm_motor_omega_now(const PwmMotorState *s)
+{
+    double dt = (double) (qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) -
+                          s->anchor_ns) / 1e9;
+
+    return s->omega_inf +
+           (s->omega0 - s->omega_inf) * exp(-dt / pwm_motor_tau(s));
+}
+
+/*
+ * Current-sense model behind the "isen" line: the conduction share
+ * gives the applied duty, friction and the panel load contribute a
+ * steady component, and any slip between the applied duty and the
+ * back-EMF speed contributes a proportional current, clamped to full
+ * scale. Undriven reads zero (regeneration is not modelled). The
+ * constants are chosen so a stalled full-duty drive saturates the
+ * sense, while no-load running sits near its 5 % floor.
+ */
+static uint32_t pwm_motor_isen_code(const PwmMotorState *s)
+{
+    double w_sync = (double) s->rpm_per_volt * s->vbus_mv / 1e3 *
+                    2.0 * PI / 60.0;
+    double duty = 0.0;
+    double load = 0.0;
+    double slip;
+    double i;
+
+    if (pwm_motor_drive_on(s)) {
+        duty = s->panel_manual ? s->panel_duty / 100.0 : 1.0;
+        load = s->panel_manual ? s->panel_load / 100.0 : 0.0;
+    }
+    slip = duty;
+    if (w_sync > 0.0) {
+        slip -= fabs(pwm_motor_omega_now(s)) / w_sync;
+    }
+    i = 0.05 * duty + 0.45 * load + 0.9 * (slip > 0.0 ? slip : 0.0);
+    if (i < 0.0) {
+        i = 0.0;
+    } else if (i > 1.0) {
+        i = 1.0;
+    }
+    return (uint32_t) (i * 65535.0 + 0.5);
+}
+
+/*
+ * The rotor accelerates continuously between drive events, so the
+ * sense line is re-sampled every millisecond while it can still move:
+ * a running drive, or a line that has not yet relaxed to zero.
+ */
+static void pwm_motor_emit_isen(PwmMotorState *s, uint32_t code)
+{
+    for (unsigned n = 0; n < PWM_MOTOR_ISEN_LINES; n++) {
+        if (s->isen[n]) {
+            qemu_set_irq(s->isen[n], code);
+        }
+    }
+    s->isen_last = code;
+}
+
+static void pwm_motor_isen_tick(void *opaque)
+{
+    PwmMotorState *s = opaque;
+    uint32_t code = pwm_motor_isen_code(s);
+
+    if ((int64_t) code != s->isen_last) {
+        pwm_motor_emit_isen(s, code);
+    }
+    if (pwm_motor_drive_on(s) || code != 0) {
+        timer_mod(s->isen_timer,
+                  qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + SCALE_MS);
+    }
+}
+
+static void pwm_motor_update_isen(PwmMotorState *s)
+{
+    pwm_motor_emit_isen(s, pwm_motor_isen_code(s));
+    timer_mod(s->isen_timer,
+              qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + SCALE_MS);
+}
+
 /* Closed-form rotor angle dt >= 0 seconds past the anchor. */
 static double pwm_motor_theta_at(const PwmMotorState *s, double dt)
 {
@@ -121,6 +202,7 @@ static void pwm_motor_reanchor(PwmMotorState *s)
         s->anchor_ns = now;
     }
     s->omega_inf = pwm_motor_omega_inf(s);
+    pwm_motor_update_isen(s);
 }
 
 /*
@@ -258,6 +340,7 @@ static void pwm_motor_tick(void *opaque)
 
     pwm_motor_emit(s);
     pwm_motor_schedule(s);
+    pwm_motor_update_isen(s);
 }
 
 /*
@@ -340,15 +423,18 @@ static void pwm_motor_panel_send(PwmMotorState *s)
     s->win_a = s->a_rises;
     s->win_b = s->b_rises;
 
+    pwm_motor_update_isen(s);
     msg = g_strdup_printf(
         "{\"t\":%" PRId64 ",\"rpm\":%.1f,\"deg\":%.1f,\"rev\":%.2f,"
         "\"manual\":%d,\"en\":%d,\"dir\":%d,\"duty\":%.1f,"
-        "\"load\":%.1f,\"a\":%" PRIu64 ",\"b\":%" PRIu64 ","
+        "\"load\":%.1f,\"i\":%.1f,\"a\":%" PRIu64 ",\"b\":%" PRIu64 ","
         "\"af\":%.1f,\"bf\":%.1f,\"A\":%d,\"B\":%d,\"phase\":%u}\n",
         now / 1000000, omega * 60.0 / (2.0 * PI), deg,
         theta / (2.0 * PI), s->panel_manual ? 1 : 0,
         pwm_motor_en_eff(s) ? 1 : 0, pwm_motor_dir_eff(s) ? 1 : 0,
-        duty, s->panel_load, s->a_rises, s->b_rises, af, bf,
+        duty, s->panel_load,
+        (double) pwm_motor_isen_code(s) * 100.0 / 65535.0,
+        s->a_rises, s->b_rises, af, bf,
         s->a_level ? 1 : 0, s->b_level ? 1 : 0,
         (unsigned int) (s->quarter & 3));
     qemu_chr_fe_write_all(&s->chr, (const uint8_t *) msg, strlen(msg));
@@ -461,6 +547,8 @@ static void pwm_motor_reset(DeviceState *dev)
     PwmMotorState *s = PWM_MOTOR(dev);
 
     timer_del(s->timer);
+    timer_del(s->isen_timer);
+    s->isen_last = -1;
     s->anchor_ns = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
     s->omega0 = 0.0;
     s->theta0 = 0.0;
@@ -480,6 +568,7 @@ static void pwm_motor_reset(DeviceState *dev)
     qemu_set_irq(s->tach[0], 0);
     qemu_set_irq(s->tach[1], 0);
     pwm_motor_schedule(s);
+    pwm_motor_update_isen(s);
 }
 
 static void pwm_motor_realize(DeviceState *dev, Error **errp)
@@ -496,6 +585,8 @@ static void pwm_motor_realize(DeviceState *dev, Error **errp)
         return;
     }
     s->timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, pwm_motor_tick, s);
+    s->isen_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, pwm_motor_isen_tick,
+                                 s);
     s->panel_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, pwm_motor_panel_tick,
                                   s);
     s->rx = g_string_new("");
@@ -555,6 +646,7 @@ static int pwm_motor_post_load(void *opaque, int version_id)
         timer_mod(s->panel_timer,
                   qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + 1);
     }
+    pwm_motor_update_isen(s);
     return 0;
 }
 
@@ -610,6 +702,7 @@ static void pwm_motor_init(Object *obj)
     qdev_init_gpio_in_named(dev, pwm_motor_dir_input, "dir", 1);
     qdev_init_gpio_in_named(dev, pwm_motor_en_input, "en", 1);
     qdev_init_gpio_out_named(dev, s->tach, "tach", PWM_MOTOR_TACH_LINES);
+    qdev_init_gpio_out_named(dev, s->isen, "isen", PWM_MOTOR_ISEN_LINES);
 }
 
 static const TypeInfo pwm_motor_types[] = {

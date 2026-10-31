@@ -50,6 +50,7 @@
 #include "hw/misc/stm32n6_usb.h"
 #include "hw/misc/unimp.h"
 #include "hw/misc/stm32n6_xspi.h"
+#include "hw/adc/stm32n6_adc.h"
 #include "hw/core/clock.h"
 #include "hw/core/qdev-clock.h"
 #include "hw/core/qdev-properties.h"
@@ -153,6 +154,8 @@ static const struct GpioMap {
 
 #define N6_CSI_BASE     0x48006000
 #define N6_CSI_IRQ      47
+#define N6_ADC1_BASE    0x40022000  /* ADC2 at +0x1000 */
+#define N6_ADC12_IRQ    46          /* ADC1 & ADC2 shared line */
 #define N6_XSPI_IRQ     170  /* xspi1..3 -> 170..172 */
 
 #define N6_IWDG_BASE    0x46004800
@@ -512,6 +515,12 @@ static void stm32n6_connect_motor(STM32N6MachineState *s,
         qdev_get_gpio_in_named(tim_dev[m->tacht], "ti", m->tachch));
     stm32n6_motor_drive(s, motor, "dir", m->dir);
     stm32n6_motor_drive(s, motor, "en", m->en);
+    if (s->adc[0]) {
+        qdev_connect_gpio_out_named(motor, "isen", 0,
+            qdev_get_gpio_in_named(s->adc[0], "ain0", 0));
+        qdev_connect_gpio_out_named(motor, "isen", 1,
+            qdev_get_gpio_in_named(s->adc[1], "ain0", 0));
+    }
     g_free(m->dir);
     g_free(m->en);
 }
@@ -718,6 +727,34 @@ static void create_usb_phyc(STM32N6MachineState *s, const char *name,
     map_secure_alias(s, name, sysbus_mmio_get_region(sbd, 0), base);
 }
 
+/*
+ * ADC1/ADC2: created always. The ADC1 window carries the common
+ * block (CSR/CCR/CDR at +0x300); the two instances cross-link as
+ * peers so the common status image can mirror the slave.
+ */
+static void create_adcs(STM32N6MachineState *s)
+{
+    for (int i = 0; i < 2; i++) {
+        DeviceState *dev = qdev_new(TYPE_STM32N6_ADC);
+
+        qdev_prop_set_uint8(dev, "instance", i + 1);
+        s->adc[i] = dev;
+    }
+    for (int i = 0; i < 2; i++) {
+        DeviceState *dev = s->adc[i];
+        SysBusDevice *sbd = SYS_BUS_DEVICE(dev);
+
+        sysbus_realize_and_unref(sbd, &error_fatal);
+        STM32N6_ADC(dev)->peer = STM32N6_ADC(s->adc[1 - i]);
+        sysbus_mmio_map(sbd, 0, N6_ADC1_BASE + i * 0x1000);
+        map_secure_alias(s, i ? "stm32n6.adc2" : "stm32n6.adc1",
+                         sysbus_mmio_get_region(sbd, 0),
+                         N6_ADC1_BASE + i * 0x1000);
+        qdev_connect_gpio_out_named(dev, "irq", 0,
+            qdev_get_gpio_in(DEVICE(&s->armv7m), N6_ADC12_IRQ));
+    }
+}
+
 static void stm32n6_machine_init(MachineState *machine)
 {
     STM32N6MachineState *s = STM32N6_MACHINE(machine);
@@ -804,6 +841,7 @@ static void stm32n6_machine_init(MachineState *machine)
     create_csi(s);
     create_pwr(s);
     create_rcc(s);
+    create_adcs(s);
     {
         N6MotorSpec motor;
         bool have_motor = stm32n6_motor_parse(s, &motor);
