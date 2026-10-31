@@ -988,6 +988,7 @@ static void stm32n6_udc_ep0_finish(Stm32n6UdcState *s, int status,
     }
     s->ep0_packet = NULL;
     s->ep0_mirrored = 0;
+    s->ep0_in_short = false;
     p->status = status;
     if (status == USB_RET_SUCCESS) {
         /*
@@ -1036,6 +1037,9 @@ static void stm32n6_udc_ep0_mirror(Stm32n6UdcState *s)
             }
             memcpy(udev->data_buf + s->ep0_mirrored, buf, len);
             s->ep0_mirrored += len;
+            if (len < STM32N6_UDC_EP0_MPS) {
+                s->ep0_in_short = true;
+            }
             if (done) {
                 stm32n6_udc_ep_raise(s, 0, EP_DIR_IN,
                                      R_USB_DEPINT_XFRC_MASK);
@@ -1112,13 +1116,19 @@ static void stm32n6_udc_ep0_setup_delivered(Stm32n6UdcState *s)
     }
     if (udev->setup_buf[0] & USB_DIR_IN) {
         /*
-         * Wait for the whole data stage, not just the packet the driver
-         * has armed: with EP0's 64-byte Tx FIFO the driver arms and
-         * refills one packet at a time (ep0_pending), so a per-arm
-         * threshold would finish the request on the first packet and the
-         * core would truncate the stage to it.
+         * The stage ends when the driver has sent everything it has:
+         * silicon ends an IN stage on the driver's short (or zero
+         * length) packet, whatever the host asked for. Waiting for the
+         * host's wLength instead would strand every request that
+         * answers with less than wLength (e.g. GET_DESCRIPTOR with a
+         * wLength larger than the descriptor). Still wait for whole
+         * packets: with EP0's 64-byte Tx FIFO the driver arms one
+         * packet at a time, and finishing on the first full packet
+         * would let the core truncate the stage to it.
          */
-        if (s->ep0_mirrored < udev->setup_len) {
+        if (!s->ep0_in_short &&
+            s->ep0_mirrored < MIN((unsigned)udev->setup_len,
+                                  sizeof(udev->data_buf))) {
             /* the driver has armed the data stage but not filled it yet */
             return;
         }
@@ -1311,6 +1321,7 @@ static void stm32n6_udc_state_reset(Stm32n6UdcState *s)
     }
     stm32n6_udc_rx_flush(s);
     s->ep0_mirrored = 0;
+    s->ep0_in_short = false;
     s->ep0_out_injected = 0;
     /* real silicon boots soft-disconnected; drivers pull the bus in by
      * clearing DCTL.SDIS, which the pullup edge only sees from here */
@@ -1917,7 +1928,20 @@ static void stm32n6_udc_gadget_handle_control(USBDevice *udev, USBPacket *p,
     }
     stm32n6_udc_rx_drop_out(s);
     s->ep0_mirrored = 0;
+    s->ep0_in_short = false;
     s->ep0_out_injected = 0;
+    /*
+     * Silicon flushes EP0's IN data phase the moment a new SETUP is
+     * captured: a status-ZLP or partial-data arm left over from the
+     * previous transfer must not linger, or the mirror would drain it
+     * as the first packet of this request and inject a stale
+     * XFERCOMPL (and with it a bogus "transfer complete" event) into
+     * the driver's brand-new control transfer.
+     */
+    stm32n6_udc_ep_set_tsiz(s, 0, EP_DIR_IN, 0, 0);
+    e->tx_head = 0;
+    e->tx_count = 0;
+    e->tx_pend_bytes = 0;
 
     bytes = sizeof(udev->setup_buf);
     if (stm32n6_udc_rx_free(s) < bytes ||

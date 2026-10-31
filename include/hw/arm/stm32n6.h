@@ -25,7 +25,12 @@ struct STM32N6MachineState {
     MachineState parent;
 
     ARMv7MState armv7m;
+    /* CDC socket bridge spec: ":PORT" (TCP server on localhost), "chr:ID"
+     * (existing -chardev id), or comma-free qemu_chr_new spec. When set, an
+     * in-QEMU CDC host proxy owns the USB1 cable and bridges the tinyusb
+     * gadget's bulk endpoints to the chardev (host:mode=none). */
     DeviceState *gpio[NUM_N6_GPIOS];
+    char *cdc_socket;
     char *gpio_input_file;
     uint32_t xspi_size[3];
 };

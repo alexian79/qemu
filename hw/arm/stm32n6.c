@@ -14,6 +14,9 @@
  * Machine property:
  *   gpio-input-file="path"  lines "PORT PIN VALUE" (e.g. "A 3 1")
  *   drive the corresponding GPIO input lines at machine start.
+ *   cdc-socket="SPEC"   bridge the USB1 CDC gadget to a chardev via an
+ *   in-QEMU CDC host proxy: ":PORT" (TCP server on lo), "chr:ID"
+ *   (existing -chardev), or any comma-free qemu_chr_new spec.
  *
  * See the COPYING file in the top-level directory.
  */
@@ -21,6 +24,7 @@
 #include "qemu/osdep.h"
 #include "qemu/error-report.h"
 #include "qapi/error.h"
+#include "chardev/char.h"
 #include "hw/arm/armv7m.h"
 #include "hw/arm/stm32n6.h"
 #include "hw/char/stm32n6_usart.h"
@@ -32,6 +36,7 @@
 #include "hw/misc/stm32n6_rcc.h"
 #include "hw/usb/hcd-dwc2.h"
 #include "hw/usb/stm32n6_udc.h"
+#include "hw/usb/cdc-proxy.h"
 #include "hw/misc/stm32n6_usb.h"
 #include "hw/misc/unimp.h"
 #include "hw/misc/stm32n6_xspi.h"
@@ -334,6 +339,38 @@ static void create_usb(STM32N6MachineState *s, BusState *host_bus)
 
     object_property_set_link(OBJECT(gadget), "udc", OBJECT(udc),
                              &error_abort);
+    if (s->cdc_socket) {
+        /*
+         * With a CDC socket configured, the in-QEMU host proxy owns the
+         * cable: enumerate the gadget and bridge its bulk endpoints to
+         * the chardev; the DWC2 host controller is not created at all.
+         */
+        DeviceState *proxy = qdev_new(TYPE_CDC_PROXY);
+        Chardev *chr;
+
+        if (s->cdc_socket[0] == ':') {
+            /* ":PORT" shorthand: TCP server on localhost, non-blocking */
+            char *spec = g_strdup_printf(
+                "tcp:127.0.0.1%s,server=on,wait=off", s->cdc_socket);
+
+            chr = qemu_chr_new("cdc-proxy", spec, NULL);
+            g_free(spec);
+        } else if (g_str_has_prefix(s->cdc_socket, "chr:")) {
+            /* reference to a -chardev created on the command line */
+            chr = qemu_chr_find(s->cdc_socket + 4);
+        } else {
+            chr = qemu_chr_new("cdc-proxy", s->cdc_socket, NULL);
+        }
+
+        if (chr == NULL) {
+            error_report("cannot create cdc-proxy chardev from '%s'",
+                         s->cdc_socket);
+            exit(1);
+        }
+        qdev_prop_set_chr(proxy, "chardev", chr);
+        sysbus_realize_and_unref(SYS_BUS_DEVICE(proxy), &error_fatal);
+        host_bus = QLIST_FIRST(&DEVICE(proxy)->child_bus);
+    }
     qdev_realize(DEVICE(gadget), host_bus, &error_fatal);
     object_unref(OBJECT(gadget));
 }
@@ -454,7 +491,8 @@ static void stm32n6_machine_init(MachineState *machine)
     create_pwr(s);
     create_rcc(s);
     {
-        BusState *host_bus = create_usb_host(s);
+        /* With cdc-socket the proxy is the host; no DWC2 controller. */
+        BusState *host_bus = s->cdc_socket ? NULL : create_usb_host(s);
 
         create_usb(s, host_bus);
     }
@@ -485,6 +523,22 @@ static void stm32n6_set_gpio_input_file(Object *obj, const char *value,
     s->gpio_input_file = g_strdup(value);
 }
 
+static char *stm32n6_get_cdc_socket(Object *obj, Error **errp)
+{
+    STM32N6MachineState *s = STM32N6_MACHINE(obj);
+
+    return g_strdup(s->cdc_socket);
+}
+
+static void stm32n6_set_cdc_socket(Object *obj, const char *value,
+                                   Error **errp)
+{
+    STM32N6MachineState *s = STM32N6_MACHINE(obj);
+
+    g_free(s->cdc_socket);
+    s->cdc_socket = g_strdup(value);
+}
+
 static void stm32n6_machine_class_init(ObjectClass *oc, const void *data)
 {
     MachineClass *mc = MACHINE_CLASS(oc);
@@ -497,6 +551,9 @@ static void stm32n6_machine_class_init(ObjectClass *oc, const void *data)
     object_class_property_add_str(oc, "gpio-input-file",
                                   stm32n6_get_gpio_input_file,
                                   stm32n6_set_gpio_input_file);
+    object_class_property_add_str(oc, "cdc-socket",
+                                  stm32n6_get_cdc_socket,
+                                  stm32n6_set_cdc_socket);
     object_class_property_add_uint32_ptr(oc, "xspi1-size",
                                          offsetof(STM32N6MachineState,
                                                   xspi_size[0]),

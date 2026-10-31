@@ -184,6 +184,9 @@ struct Stm32n6UdcState {
      */
     USBPacket *ep0_packet;
     unsigned ep0_mirrored;
+    /* set when the last drained EP0 IN packet was short (ends an IN
+     * data stage regardless of the host-requested length) */
+    bool ep0_in_short;
     unsigned ep0_out_injected;
 };
 

@@ -3,6 +3,7 @@ hw_usb_modules = {}
 # usb subsystem core
 system_ss.add(when: 'CONFIG_USB', if_true: files(
   'bus.c',
+  'cdc-proxy.c',
   'combined-packet.c',
   'core.c',
   'desc.c',
