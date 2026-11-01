@@ -205,7 +205,7 @@ static int64_t stm32n6_adc_halfcycles_ns(const Stm32n6AdcState *s,
                              s->clk_hz);
 }
 
-/* the CCR gates physically live in the master (instance 1) window */
+/* the CCR gates physically live in the ADC12 common block (owned by instance 1) */
 static uint32_t stm32n6_adc_ccr(const Stm32n6AdcState *s)
 {
     if (s->instance == 1) {

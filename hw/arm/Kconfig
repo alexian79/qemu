@@ -108,6 +108,7 @@ config STM32N6
     select STM32N6_IWDG
     select STM32N6_WWDG
     select STM32N6_ADC
+    select OR_IRQ
     select PWM_MOTOR
     select SHEET_TRANSPORT
     select USB_DWC2

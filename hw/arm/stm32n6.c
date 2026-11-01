@@ -36,6 +36,7 @@
 #include "hw/arm/armv7m.h"
 #include "hw/arm/stm32n6.h"
 #include "hw/char/stm32n6_usart.h"
+#include "hw/core/or-irq.h"
 #include "hw/core/irq.h"
 #include "hw/dma/stm32n6_dma.h"
 #include "hw/timer/stm32n6_tim.h"
@@ -159,7 +160,7 @@ static const struct GpioMap {
 
 #define N6_CSI_BASE     0x48006000
 #define N6_CSI_IRQ      47
-#define N6_ADC1_BASE    0x40022000  /* ADC2 at +0x1000 */
+#define N6_ADC1_BASE    0x40022000  /* ADC2 at +0x100, common at +0x300 */
 #define N6_ADC12_IRQ    46          /* ADC1 & ADC2 shared line */
 #define N6_XSPI_IRQ     170  /* xspi1..3 -> 170..172 */
 
@@ -894,16 +895,46 @@ static void create_adcs(STM32N6MachineState *s)
     for (int i = 0; i < 2; i++) {
         DeviceState *dev = s->adc[i];
         SysBusDevice *sbd = SYS_BUS_DEVICE(dev);
+        MemoryRegion *block;
+        hwaddr base = N6_ADC1_BASE + i * 0x100;
 
         sysbus_realize_and_unref(sbd, &error_fatal);
         STM32N6_ADC(dev)->peer = STM32N6_ADC(s->adc[1 - i]);
-        sysbus_mmio_map(sbd, 0, N6_ADC1_BASE + i * 0x1000);
-        map_secure_alias(s, i ? "stm32n6.adc2" : "stm32n6.adc1",
-                         sysbus_mmio_get_region(sbd, 0),
-                         N6_ADC1_BASE + i * 0x1000);
-        qdev_connect_gpio_out_named(dev, "irq", 0,
-            qdev_get_gpio_in(DEVICE(&s->armv7m), N6_ADC12_IRQ));
+
+        block = g_new(MemoryRegion, 1);
+        memory_region_init_alias(block, OBJECT(s),
+                                 i ? "stm32n6.adc2" : "stm32n6.adc1",
+                                 sysbus_mmio_get_region(sbd, 0), 0, 0x100);
+        memory_region_add_subregion(get_system_memory(), base, block);
+        map_secure_alias(s, i ? "stm32n6.adc2.sec" : "stm32n6.adc1.sec",
+                         block, base);
     }
+
+    /* ADC12 common block: alias at offset 0x300 of ADC1's region */
+    {
+        MemoryRegion *common = g_new(MemoryRegion, 1);
+
+        memory_region_init_alias(common, OBJECT(s),
+                                 "stm32n6.adc12common",
+                                 sysbus_mmio_get_region(
+                                     SYS_BUS_DEVICE(s->adc[0]), 0),
+                                 0x300, 0x100);
+        memory_region_add_subregion(get_system_memory(),
+                                    N6_ADC1_BASE + 0x300, common);
+        map_secure_alias(s, "stm32n6.adc12common.sec", common,
+                         N6_ADC1_BASE + 0x300);
+    }
+
+    /* shared ADC1_2 line: OR-aggregate both instance outputs */
+    orirq = qdev_new(TYPE_OR_IRQ);
+    qdev_prop_set_uint32(orirq, "num-lines", 2);
+    qdev_realize_and_unref(orirq, NULL, &error_fatal);
+    for (int i = 0; i < 2; i++) {
+        qdev_connect_gpio_out_named(s->adc[i], "irq", 0,
+                                    qdev_get_gpio_in(orirq, i));
+    }
+    qdev_connect_gpio_out(orirq, 0,
+                          qdev_get_gpio_in(DEVICE(&s->armv7m), N6_ADC12_IRQ));
 }
 
 static void stm32n6_machine_init(MachineState *machine)
