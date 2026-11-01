@@ -1140,21 +1140,47 @@ static void stm32n6_machine_init(MachineState *machine)
         /* ELF images load at their own segment addresses; a raw
          * binary lands at boot-base (default: the boot source ITCM
          * alias 0x10000000, matching init-svtor above). The size
-         * limit for the raw path is the remainder of the RAM block
+         * limit for the raw path is the remainder of the window
          * containing the load address: load_image_targphys only
          * checks its max_size argument and silently truncates
-         * writes past a region end, so a flat 64 MiB cap would
-         * turn a too-large image into silent corruption instead of
-         * an error. Addresses outside the RAM blocks (flash boot
-         * windows) keep the 64 MiB limit. */
+         * writes past a region end, so any cap larger than the
+         * aperture (a flat 64 MiB, say) would turn a too-large
+         * image into silent corruption. Windows are the RAM blocks
+         * (at their non-secure base and secure +0x10000000 alias)
+         * and the XSPI apertures sized by the xspi1..3-size
+         * properties. A boot-base outside every modeled window
+         * would discard the load just as quietly, so it is a hard
+         * error. */
         uint64_t base = s->boot_base ? s->boot_base : 0x10000000ULL;
-        uint64_t limit = 64 * MiB;
-        for (int i = 0; i < ARRAY_SIZE(n6_rams); i++) {
-            if (base >= n6_rams[i].base &&
-                base < n6_rams[i].base + n6_rams[i].size) {
-                limit = n6_rams[i].base + n6_rams[i].size - base;
-                break;
+        uint64_t limit = 0;
+
+        for (int i = 0; i < ARRAY_SIZE(n6_rams) && !limit; i++) {
+            for (int a = 0; a < 2; a++) {
+                uint64_t wb = n6_rams[i].base -
+                              (a ? STM32N6_ALIAS_OFFSET : 0);
+                if (base >= wb && base < wb + n6_rams[i].size) {
+                    limit = wb + n6_rams[i].size - base;
+                    break;
+                }
             }
+        }
+        for (int i = 0; i < ARRAY_SIZE(n6_xspis) && !limit; i++) {
+            uint64_t sz = s->xspi_size[i];
+            uint64_t wb = n6_xspis[i].mem_base;
+
+            if (sz == 0 && i == 0) {
+                sz = 64;  /* default Octal-RAM PSRAM, see create_xspi */
+            }
+            sz *= MiB;
+            if (sz && base >= wb && base < wb + sz) {
+                limit = wb + sz - base;
+            }
+        }
+        if (!limit) {
+            error_report("stm32n6: boot-base 0x%" PRIx64
+                         " is outside every modeled memory window;"
+                         " a raw image load would be discarded", base);
+            exit(1);
         }
         armv7m_load_kernel(s->armv7m.cpu, machine->kernel_filename,
                            base, limit);
