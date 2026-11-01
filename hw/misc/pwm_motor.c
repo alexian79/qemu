@@ -589,6 +589,7 @@ static void pwm_motor_chr_event(void *opaque, QEMUChrEvent event)
                   qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + 1);
         break;
     case CHR_EVENT_CLOSED:
+        g_string_truncate(s->rx, 0);  /* no partial line for next client */
         timer_del(s->panel_timer);
         if (s->panel_manual) {
             pwm_motor_measure_tick(s);

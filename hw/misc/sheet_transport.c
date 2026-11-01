@@ -604,14 +604,6 @@ static void st_handle_line(SheetTransportState *s, const char *line)
                 s->d[i].p_duty = 0.0;
             }
         } else if (!strcmp(cmd, "duty")) {
-        } else if (!strcmp(cmd, "en")) {
-            s->pen = st_qbool(q, "on", true);
-        } else if (!strcmp(cmd, "stop")) {
-            s->pen = false;
-            for (int i = 0; i < 2; i++) {
-                s->d[i].manual = false;
-            }
-        } else if (!strcmp(cmd, "duty")) {
             int m = (int) st_qnum(q, "m", 0);
 
             if (m >= 0 && m < 2) {
@@ -667,6 +659,7 @@ static void st_chr_event(void *opaque, QEMUChrEvent event)
                   qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + 20 * SCALE_MS);
         break;
     case CHR_EVENT_CLOSED:
+        g_string_truncate(s->rx, 0);   /* no partial line for next client */
         timer_del(s->panel_timer);
         /* a dropped panel gives up any raw drive it commanded */
         for (int i = 0; i < 2; i++) {
@@ -697,7 +690,9 @@ static void st_reset(DeviceState *dev)
     s->pause_from = 0;
     s->duty_ns = s->start_ns;
     for (int i = 0; i < 2; i++) {
-        s->d[i] = (SheetDomain){ .dir_level = true };
+        /* manual drive defaults to forward: p_dir == 0 would make a
+         * duty-only command stall the domain */
+        s->d[i] = (SheetDomain){ .dir_level = true, .p_dir = 1.0 };
     }
     timer_del(s->timer);
     for (int i = 0; i < SHEET_SENSORS; i++) {
