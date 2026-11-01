@@ -1139,10 +1139,25 @@ static void stm32n6_machine_init(MachineState *machine)
     if (machine->kernel_filename) {
         /* ELF images load at their own segment addresses; a raw
          * binary lands at boot-base (default: the boot source ITCM
-         * alias 0x10000000, matching init-svtor above) */
+         * alias 0x10000000, matching init-svtor above). The size
+         * limit for the raw path is the remainder of the RAM block
+         * containing the load address: load_image_targphys only
+         * checks its max_size argument and silently truncates
+         * writes past a region end, so a flat 64 MiB cap would
+         * turn a too-large image into silent corruption instead of
+         * an error. Addresses outside the RAM blocks (flash boot
+         * windows) keep the 64 MiB limit. */
+        uint64_t base = s->boot_base ? s->boot_base : 0x10000000ULL;
+        uint64_t limit = 64 * MiB;
+        for (int i = 0; i < ARRAY_SIZE(n6_rams); i++) {
+            if (base >= n6_rams[i].base &&
+                base < n6_rams[i].base + n6_rams[i].size) {
+                limit = n6_rams[i].base + n6_rams[i].size - base;
+                break;
+            }
+        }
         armv7m_load_kernel(s->armv7m.cpu, machine->kernel_filename,
-                           s->boot_base ? s->boot_base : 0x10000000ULL,
-                           256 * KiB);
+                           base, limit);
     }
 
     stm32n6_apply_gpio_inputs(s);
