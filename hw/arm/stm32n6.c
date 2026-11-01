@@ -348,6 +348,75 @@ static void create_watchdogs(STM32N6MachineState *s)
  * GPIO input lines so the pin (in AF mode) mirrors the channel waveform
  * in IDR. Channels beyond an instance's channel count are refused.
  */
+typedef struct N6PwmRoute {
+    int port;      /* 0 == port A */
+    int pin;       /* 0..15 */
+    int tim;       /* index into n6_tims[] or -1 */
+    int ch;        /* 1..4 */
+} N6PwmRoute;
+
+static bool stm32n6_parse_pwm_entry(const char *entry, N6PwmRoute *r)
+{
+    char portch;
+    int pin, ch, t;
+
+    if (sscanf(entry, " %c%d : %*[^:]: %d", &portch, &pin, &ch) != 3) {
+        error_report("stm32n6: bad pwm route '%s'", entry);
+        return false;
+    }
+    r->port = g_ascii_toupper(portch) - 'A';
+    r->pin = pin;
+    r->ch = ch;
+    if (r->port < 0 || r->port >= NUM_N6_GPIOS || pin < 0 || pin > 15 ||
+        ch < 1 || ch > 4) {
+        error_report("stm32n6: bad pwm route '%s'", entry);
+        return false;
+    }
+    for (t = 0; t < ARRAY_SIZE(n6_tims); t++) {
+        const char *colon = strchr(entry, ':');
+        const char *start = colon + 1;
+        const char *end = strchr(start, ':');
+
+        if (end - start == (ptrdiff_t)strlen(n6_tims[t].name) &&
+            !g_ascii_strncasecmp(start, n6_tims[t].name, end - start)) {
+            break;
+        }
+    }
+    if (t == ARRAY_SIZE(n6_tims) || ch > n6_tims[t].channels) {
+        error_report("stm32n6: pwm route '%s': unknown timer or channel",
+                     entry);
+        r->tim = -1;
+        return false;
+    }
+    r->tim = t;
+    return true;
+}
+
+/*
+ * Channels that the machine drives through GPIO routes must keep their
+ * waveform engine armed even when the guest leaves CCxIE/UIE clear: the
+ * "live-outputs" mask tells the timer model to schedule for them.
+ * This mask must be complete before the timers are realized.
+ */
+static uint32_t stm32n6_pwm_live_mask(STM32N6MachineState *s, int tim)
+{
+    g_auto(GStrv) entries = NULL;
+    uint32_t mask = 0;
+
+    if (!s->pwm_route) {
+        return 0;
+    }
+    entries = g_strsplit(s->pwm_route, ";", -1);
+    for (int i = 0; entries[i]; i++) {
+        N6PwmRoute r;
+
+        if (stm32n6_parse_pwm_entry(entries[i], &r) && r.tim == tim) {
+            mask |= BIT(r.ch - 1);
+        }
+    }
+    return mask;
+}
+
 static void stm32n6_route_pwm(STM32N6MachineState *s, DeviceState **tim_dev)
 {
     g_auto(GStrv) entries = NULL;
@@ -357,37 +426,14 @@ static void stm32n6_route_pwm(STM32N6MachineState *s, DeviceState **tim_dev)
     }
     entries = g_strsplit(s->pwm_route, ";", -1);
     for (int i = 0; entries[i]; i++) {
-        char portch;
-        int pin, ch, port, t;
+        N6PwmRoute r;
 
-        if (sscanf(entries[i], " %c%d : %*[^:]: %d", &portch, &pin, &ch)
-            != 3) {
-            error_report("stm32n6: bad pwm route '%s'", entries[i]);
+        if (!stm32n6_parse_pwm_entry(entries[i], &r)) {
             continue;
         }
-        port = g_ascii_toupper(portch) - 'A';
-        if (port < 0 || port >= NUM_N6_GPIOS || pin < 0 || pin > 15 ||
-            ch < 1 || ch > 4) {
-            error_report("stm32n6: bad pwm route '%s'", entries[i]);
-            continue;
-        }
-        for (t = 0; t < ARRAY_SIZE(n6_tims); t++) {
-            const char *colon = strchr(entries[i], ':');
-            const char *start = colon + 1;
-            const char *end = strchr(start, ':');
-
-            if (end - start == (ptrdiff_t)strlen(n6_tims[t].name) &&
-                !g_ascii_strncasecmp(start, n6_tims[t].name, end - start)) {
-                break;
-            }
-        }
-        if (t == ARRAY_SIZE(n6_tims) || ch > n6_tims[t].channels) {
-            error_report("stm32n6: pwm route '%s': unknown timer or "
-                         "channel", entries[i]);
-            continue;
-        }
-        qdev_connect_gpio_out_named(tim_dev[t], "ch", ch - 1,
-                                    qdev_get_gpio_in(s->gpio[port], pin));
+        qdev_connect_gpio_out_named(tim_dev[r.tim], "ch", r.ch - 1,
+                                    qdev_get_gpio_in(s->gpio[r.port],
+                                                     r.pin));
     }
 }
 
@@ -1033,9 +1079,11 @@ static void stm32n6_machine_init(MachineState *machine)
         DeviceState *tim_dev[ARRAY_SIZE(n6_tims)];
 
         for (int i = 0; i < ARRAY_SIZE(n6_tims); i++) {
-            uint32_t live = (have_motor && i == motor.pwmt) ?
-                            BIT(motor.pwmch - 1) : 0;
+            uint32_t live = stm32n6_pwm_live_mask(s, i);
 
+            if (have_motor && i == motor.pwmt) {
+                live |= BIT(motor.pwmch - 1);
+            }
             if (have_trans) {
                 for (int d = 0; d < 2; d++) {
                     if (i == trans.pwmt[d]) {
