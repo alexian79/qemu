@@ -170,14 +170,19 @@ static void st_emit_sensors(SheetTransportState *s)
 {
     uint32_t blocked = 0;
 
-    for (int i = 0; i < SHEET_SENSORS; i++) {
-        double se = st_sensor_s(s, i);
+    if (s->ext) {
+        /* external physics world owns the bed: inject its beam bits */
+        blocked = s->ext_bits;
+    } else {
+        for (int i = 0; i < SHEET_SENSORS; i++) {
+            double se = st_sensor_s(s, i);
 
-        for (uint32_t k = 0; k < s->ns; k++) {
-            if (s->sh[k].s > se - ST_WIN_HALF &&
-                s->sh[k].s - s->sheet_len_mm < se + ST_WIN_HALF) {
-                blocked |= 1u << i;
-                break;
+            for (uint32_t k = 0; k < s->ns; k++) {
+                if (s->sh[k].s > se - ST_WIN_HALF &&
+                    s->sh[k].s - s->sheet_len_mm < se + ST_WIN_HALF) {
+                    blocked |= 1u << i;
+                    break;
+                }
             }
         }
     }
@@ -478,10 +483,10 @@ static void st_send_tel(SheetTransportState *s)
         g_string_append_printf(g, "%s%d", i ? "," : "",
                                (int) ((s->lvl >> i) & 1u));
     }
-    g_string_append_printf(g, "],\"pen\":%d,\"frozen\":%d,\"ns\":%" PRIu32
-                           ",\"state\":\"%s\"}\n",
-                           s->pen ? 1 : 0, s->frozen ? 1 : 0, s->ns,
-                           st_state_str(s));
+    g_string_append_printf(g, "],\"pen\":%d,\"frozen\":%d,\"ext\":%d,"
+                           "\"ns\":%" PRIu32 ",\"state\":\"%s\"}\n",
+                           s->pen ? 1 : 0, s->frozen ? 1 : 0, s->ext ? 1 : 0,
+                           s->ns, st_state_str(s));
     qemu_chr_fe_write_all(&s->chr, (const uint8_t *) g->str, g->len);
     g_string_free(g, TRUE);
 }
@@ -542,7 +547,9 @@ static void st_handle_line(SheetTransportState *s, const char *line)
         const char *cmd = qstring_get_str(qs);
 
         if (!strcmp(cmd, "present")) {
-            if (s->ns >= SHEET_MAX_SHEETS) {
+            if (s->ext) {
+                /* external physics world owns the bed */
+            } else if (s->ns >= SHEET_MAX_SHEETS) {
                 error_report("sheet-transport: present refused, "
                              "bed full (%u sheets)", s->ns);
             } else if (s->ns && s->sh[s->ns - 1].s - s->sheet_len_mm <
@@ -553,6 +560,23 @@ static void st_handle_line(SheetTransportState *s, const char *line)
                 s->sh[s->ns].s = 0.0;
                 s->sh[s->ns].v = 0.0;
                 s->ns++;
+            }
+        } else if (!strcmp(cmd, "phys")) {
+            bool on = st_qbool(q, "on", true);
+
+            if (on != s->ext) {
+                s->ext = on;
+                if (on) {
+                    s->ns = 0;      /* world takes over the bed */
+                }
+                s->blocked = UINT32_MAX;   /* force a full re-assert */
+                st_emit_sensors(s);
+            }
+        } else if (!strcmp(cmd, "sensor")) {
+            if (s->ext) {
+                s->ext_bits = (uint32_t) qdict_get_try_int(q, "bits", 0)
+                              & 0xFu;
+                st_emit_sensors(s);
             }
         } else if (!strcmp(cmd, "en")) {
             s->pen = st_qbool(q, "on", true);
@@ -666,6 +690,8 @@ static void st_reset(DeviceState *dev)
     s->pen = true;
     s->blocked = 0;
     s->lvl = 0;
+    s->ext = false;
+    s->ext_bits = 0;
     s->start_ns = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
     s->paused_ns = 0;
     s->pause_from = 0;
@@ -777,7 +803,7 @@ static const VMStateDescription vmstate_sheet_edge = {
 
 static const VMStateDescription vmstate_sheet_transport = {
     .name = "sheet-transport",
-    .version_id = 2,
+    .version_id = 3,
     .minimum_version_id = 2,
     .post_load = st_post_load,
     .fields = (const VMStateField[]) {
@@ -794,6 +820,8 @@ static const VMStateDescription vmstate_sheet_transport = {
         VMSTATE_INT64_V(start_ns, SheetTransportState, 2),
         VMSTATE_INT64_V(paused_ns, SheetTransportState, 2),
         VMSTATE_INT64_V(pause_from, SheetTransportState, 2),
+        VMSTATE_BOOL_V(ext, SheetTransportState, 3),
+        VMSTATE_UINT32_V(ext_bits, SheetTransportState, 3),
         VMSTATE_TIMER_PTR(timer, SheetTransportState),
         VMSTATE_END_OF_LIST()
     }

@@ -70,6 +70,8 @@ struct SheetTransportState {
 
     uint32_t blocked;       /* sensor bits */
     uint32_t lvl;           /* emitted GPIO levels */
+    bool ext;               /* external physics world owns the bed */
+    uint32_t ext_bits;      /* sensor bits injected by the world */
 
     int64_t start_ns;       /* virtual time at reset */
     int64_t paused_ns;      /* accumulated panel-freeze time */
