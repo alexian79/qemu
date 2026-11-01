@@ -235,6 +235,36 @@ static void cdc_proxy_ctrl_start(CdcProxyState *s)
  * ------------------------------------------------------------------
  */
 
+/*
+ * Push staged IN bytes to the chardev. Socket-family backends accept
+ * only part of a write (or none at -EAGAIN); the remainder stays in
+ * in_buf and is retried from the IN timer, so no device->host byte is
+ * ever dropped. kick_in must not refill in_buf while a flush is live.
+ */
+static void cdc_proxy_flush(CdcProxyState *s)
+{
+    while (s->flush_off < s->flush_len) {
+        int ret = qemu_chr_fe_write(&s->chr,
+                                    s->in_buf + s->flush_off,
+                                    s->flush_len - s->flush_off);
+
+        if (ret <= 0) {
+            return;     /* backend busy: retry on the next IN tick */
+        }
+        s->flush_off += ret;
+    }
+    s->flush_off = 0;
+    s->flush_len = 0;
+}
+
+/* hand freshly received IN payload to the chardev */
+static void cdc_proxy_stage_flush(CdcProxyState *s, int actual)
+{
+    s->flush_off = 0;
+    s->flush_len = actual;
+    cdc_proxy_flush(s);
+}
+
 static void cdc_proxy_kick_in(CdcProxyState *s)
 {
     USBEndpoint *ep;
@@ -242,6 +272,13 @@ static void cdc_proxy_kick_in(CdcProxyState *s)
 
     if (!s->configured || s->in_busy || !s->gadget) {
         return;
+    }
+    if (s->flush_len) {
+        cdc_proxy_flush(s);
+        if (s->flush_len) {
+            cdc_proxy_timer_mod(s->in_timer, PUMP_IDLE_NS);
+            return;
+        }
     }
     ep = usb_ep_get(s->gadget, USB_TOKEN_IN, s->bulk_in_ep);
     if (!ep) {
@@ -259,7 +296,7 @@ static void cdc_proxy_kick_in(CdcProxyState *s)
         usb_packet_init(p);
         if (status == USB_RET_SUCCESS) {
             if (actual > 0) {
-                qemu_chr_fe_write(&s->chr, s->in_buf, actual);
+                cdc_proxy_stage_flush(s, actual);
             }
             cdc_proxy_timer_mod(s->in_timer, PUMP_IDLE_NS);
         } else if (status == USB_RET_NAK) {
@@ -277,7 +314,7 @@ static void cdc_proxy_in_done(CdcProxyState *s, int status, int actual)
     usb_packet_init(&s->in_p);
     if (status == USB_RET_SUCCESS) {
         if (actual > 0) {
-            qemu_chr_fe_write(&s->chr, s->in_buf, actual);
+            cdc_proxy_stage_flush(s, actual);
         }
         cdc_proxy_timer_mod(s->in_timer, PUMP_IDLE_NS);
     } else if (status == USB_RET_NAK) {
@@ -448,6 +485,7 @@ static void cdc_proxy_detach(USBPort *port)
     cdc_proxy_cancel(&s->out_p);
     s->in_busy = s->out_busy = false;
     s->out_len = 0;
+    s->flush_off = s->flush_len = 0;
 }
 
 static void cdc_proxy_wakeup(USBPort *port)

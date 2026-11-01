@@ -66,6 +66,10 @@ struct CdcProxyState {
     unsigned cfg_len;
     unsigned bulk_out_ep, bulk_in_ep;
     bool in_busy;
+    /* IN bytes staged in in_buf awaiting a chardev that refused them:
+     * range [flush_off, flush_len); flush_len == 0 means nothing pending */
+    int flush_off;
+    int flush_len;
     bool out_busy;
     int out_len;            /* bytes staged in out_buf */
 
