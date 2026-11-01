@@ -62,12 +62,6 @@ struct Stm32n6GpioState {
      */
     uint32_t input_level;
 
-    /*
-     * Optional clock input: accepted and migrated for board wiring
-     * compatibility, the model is not timing sensitive.
-     */
-    Clock *clk;
-
     qemu_irq output[STM32N6_GPIO_NUM_PINS];
 };
 

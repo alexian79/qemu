@@ -291,8 +291,11 @@ static void stm32n6_usart_write(void *opaque, hwaddr addr,
         return;
     case A_TDR:
         s->tdr = value;
-        /* CR1.UE (global enable) gates TX accept */
-        if (s->cr1 & R_CR1_UE_MASK) {
+        /* RM0486: the TDR write moves data into the shift register only
+         * while the transmitter runs: both UE (enable) and TE must be
+         * set, otherwise the write is stored but nothing is emitted */
+        if ((s->cr1 & (R_CR1_UE_MASK | R_CR1_TE_MASK)) ==
+            (R_CR1_UE_MASK | R_CR1_TE_MASK)) {
             uint8_t ch = value & 0xff;
 
             qemu_chr_fe_write_all(&s->chr, &ch, 1);

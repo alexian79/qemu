@@ -17,8 +17,6 @@
  *
  * PWR_CR2 PVDO deliberately reads 0: HAL code waits for the supply to
  * be VALID (PVDO == 0), so 0 lets those loops terminate too.
- *
- * The "irq" output is wired but never asserted.
  */
 
 #include "qemu/osdep.h"
@@ -81,7 +79,6 @@ static void stm32n6_pwr_init(Object *obj)
     memory_region_init_io(&s->mmio, obj, &stm32n6_pwr_ops, s,
                           TYPE_STM32N6_PWR, STM32N6_PWR_MMIO_SIZE);
     sysbus_init_mmio(SYS_BUS_DEVICE(obj), &s->mmio);
-    qdev_init_gpio_out_named(DEVICE(obj), &s->irq, STM32N6_PWR_IRQ_NAME, 1);
 }
 
 static const VMStateDescription vmstate_stm32n6_pwr = {

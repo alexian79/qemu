@@ -280,6 +280,11 @@ static void stm32n6_csi_write(void *opaque, hwaddr addr, uint64_t value,
         break;
     case STM32N6_CSI_CAP_SIZE:
         s->cap_size = v;
+        /* keep cap_offset <= cap_size so every later subtraction is
+         * non-negative without relying on the capture-line guard */
+        if (s->cap_offset > v) {
+            s->cap_offset = 0;
+        }
         break;
     case STM32N6_CSI_CAP_CTRL:
         s->cap_ctrl = v;

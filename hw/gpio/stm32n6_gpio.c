@@ -325,8 +325,6 @@ static void stm32n6_gpio_init(Object *obj)
 
     qdev_init_gpio_out(DEVICE(obj), s->output, STM32N6_GPIO_NUM_PINS);
     qdev_init_gpio_in(DEVICE(obj), stm32n6_gpio_set, STM32N6_GPIO_NUM_PINS);
-
-    s->clk = qdev_init_clock_in(DEVICE(s), "clk", NULL, s, 0);
 }
 
 static const VMStateDescription vmstate_stm32n6_gpio = {
@@ -353,7 +351,6 @@ static const VMStateDescription vmstate_stm32n6_gpio = {
         VMSTATE_UINT32(advcfgl, Stm32n6GpioState),
         VMSTATE_UINT32(advcfgr, Stm32n6GpioState),
         VMSTATE_UINT32(input_level, Stm32n6GpioState),
-        VMSTATE_CLOCK(clk, Stm32n6GpioState),
         VMSTATE_END_OF_LIST()
     }
 };

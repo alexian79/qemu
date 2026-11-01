@@ -72,25 +72,24 @@
 typedef struct N6RAMInfo {
     hwaddr base;       /* secure alias base */
     ram_addr_t size;
-    bool alias_zero;   /* also map at 0x00000000 (ITCM non-secure view) */
     const char *name;
 } N6RAMInfo;
 
 static const N6RAMInfo n6_rams[] = {
-    { 0x10000000, 256 * KiB, true,  "stm32n6.itcm" },
-    { 0x30000000, 256 * KiB, false, "stm32n6.dtcmm" },
-    { 0x34000000, 400 * KiB, false, "stm32n6.flexram" },
-    { 0x34064000, 624 * KiB, false, "stm32n6.axisram1" },
-    { 0x34100000, 1 * MiB,   false, "stm32n6.axisram2" },
-    { 0x34200000, 448 * KiB, false, "stm32n6.axisram3" },
-    { 0x34270000, 448 * KiB, false, "stm32n6.axisram4" },
-    { 0x342e0000, 448 * KiB, false, "stm32n6.axisram5" },
-    { 0x34350000, 448 * KiB, false, "stm32n6.axisram6" },
-    { 0x343c0000, 256 * KiB, false, "stm32n6.axisram7-cacheaxi" },
-    { 0x34400000, 128 * KiB, false, "stm32n6.axisram8-vencram" },
-    { 0x38000000, 16 * KiB,  false, "stm32n6.ahbsram1" },
-    { 0x38004000, 16 * KiB,  false, "stm32n6.ahbsram2" },
-    { 0x3c000000, 8 * KiB,   false, "stm32n6.bkpsram" },
+    { 0x10000000, 256 * KiB, "stm32n6.itcm" },
+    { 0x30000000, 256 * KiB, "stm32n6.dtcmm" },
+    { 0x34000000, 400 * KiB, "stm32n6.flexram" },
+    { 0x34064000, 624 * KiB, "stm32n6.axisram1" },
+    { 0x34100000, 1 * MiB,   "stm32n6.axisram2" },
+    { 0x34200000, 448 * KiB, "stm32n6.axisram3" },
+    { 0x34270000, 448 * KiB, "stm32n6.axisram4" },
+    { 0x342e0000, 448 * KiB, "stm32n6.axisram5" },
+    { 0x34350000, 448 * KiB, "stm32n6.axisram6" },
+    { 0x343c0000, 256 * KiB, "stm32n6.axisram7-cacheaxi" },
+    { 0x34400000, 128 * KiB, "stm32n6.axisram8-vencram" },
+    { 0x38000000, 16 * KiB,  "stm32n6.ahbsram1" },
+    { 0x38004000, 16 * KiB,  "stm32n6.ahbsram2" },
+    { 0x3c000000, 8 * KiB,   "stm32n6.bkpsram" },
 };
 
 typedef struct N6USARTInfo {
@@ -121,10 +120,13 @@ typedef struct N6StubInfo {
 } N6StubInfo;
 
 static const N6StubInfo n6_stubs[] = {
+    /* bases verified against CMSIS stm32n657xx.h; "flash" has no base
+     * defined in that header (controller registers absent) so its
+     * window is a defensive placeholder, not a mapping claim */
     { "exti",   0x46025000, 0x1000 },
     { "syscfg", 0x46008000, 0x1000 },
     { "flash",  0x46023000, 0x1000 },
-    { "ramcfg", 0x4602c000, 0x1000 },
+    { "ramcfg", 0x42023000, 0x1000 },
     { "dcmipp", 0x48002000, 0x1000 },
     { "dcmi",   0x48028400, 0x1000 },
     { "xspim",  0x4802b400, 0x400 },
@@ -206,15 +208,15 @@ static void stm32n6_apply_gpio_inputs(STM32N6MachineState *s)
     }
     lines = g_strsplit(contents, "\n", -1);
     for (int i = 0; lines[i]; i++) {
-        char portch, pinchar, valchar;
+        char portch;
         int pin, val, port;
 
-        if (sscanf(lines[i], " %c %c %c", &portch, &pinchar, &valchar) != 3) {
+        /* "PORT PIN VALUE", whitespace-separated; PIN is decimal so
+         * pins 10..15 are reachable (single-char scan truncated them) */
+        if (sscanf(lines[i], " %c %d %d", &portch, &pin, &val) != 3) {
             continue;  /* blank/comment lines */
         }
         port = g_ascii_toupper(portch) - 'A';
-        pin = pinchar - '0';
-        val = valchar - '0';
         if (port < 0 || port >= NUM_N6_GPIOS || pin < 0 || pin > 15 ||
             (val != 0 && val != 1)) {
             error_report("stm32n6: bad gpio-input line '%s'", lines[i]);
@@ -637,6 +639,11 @@ static bool stm32n6_transport_parse(STM32N6MachineState *s,
     for (int i = 0; i < 8 && nparts > 2 + i; i++) {
         t->pins[i] = g_strdup(parts[2 + i]);
     }
+    if (nparts > 10) {
+        error_report("stm32n6: transport '%s': too many pins (max 8 after "
+                     "the two timer specs)", s->transport_route);
+        return false;
+    }
     return true;
 }
 
@@ -926,12 +933,19 @@ static void create_usb_phyc(STM32N6MachineState *s, const char *name,
 }
 
 /*
- * ADC1/ADC2: created always. The ADC1 window carries the common
- * block (CSR/CCR/CDR at +0x300); the two instances cross-link as
- * peers so the common status image can mirror the slave.
+ * ADC1/ADC2: created always. Hardware maps ADC1 at 0x40022000 and
+ * ADC2 at 0x40022100 (each a 0x100 instance block) and the common
+ * block CSR/CCR/CDR at ADC12_COMMON 0x40022300. The device model
+ * carries the instance block at region offset +0x000 and the common
+ * block at +0x300, so every physical window is a 0x100 alias into the
+ * owning device region. Both instances drive the shared ADC1_2 line
+ * (CMSIS IRQ 46); qdev GPIO drives are last-writer, so the outputs
+ * pass through an explicit OR aggregator.
  */
 static void create_adcs(STM32N6MachineState *s)
 {
+    DeviceState *orirq;
+
     for (int i = 0; i < 2; i++) {
         DeviceState *dev = qdev_new(TYPE_STM32N6_ADC);
 
@@ -990,10 +1004,18 @@ static void stm32n6_machine_init(MachineState *machine)
     MemoryRegion *system_memory = get_system_memory();
     Clock *sysclk;
 
+    if (machine->ram_size != MACHINE_GET_CLASS(machine)->default_ram_size) {
+        error_report("stm32n6: the memory map is fixed on-die blocks; "
+                     "-m is not supported");
+        exit(1);
+    }
+
     object_initialize_child(OBJECT(machine), "armv7m", &s->armv7m,
                             TYPE_ARMV7M);
+    /* num-irq is the exact external line count; CMSIS stm32n657xx.h
+     * ends at LTDC_UP_ERR_IRQn = 194 -> lines 0..194 */
     qdev_prop_set_uint32(DEVICE(&s->armv7m), "num-irq",
-                         NUM_N6_NVIC_IRQS + 1);
+                         NUM_N6_NVIC_IRQS);
     qdev_prop_set_string(DEVICE(&s->armv7m), "cpu-type",
                          ARM_CPU_TYPE_NAME("cortex-m55"));
     qdev_prop_set_uint32(DEVICE(&s->armv7m), "init-svtor",
@@ -1115,8 +1137,12 @@ static void stm32n6_machine_init(MachineState *machine)
     create_usb_phyc(s, "stm32n6.usbphyc2", N6_USBPHYC2_BASE);
 
     if (machine->kernel_filename) {
+        /* ELF images load at their own segment addresses; a raw
+         * binary lands at boot-base (default: the boot source ITCM
+         * alias 0x10000000, matching init-svtor above) */
         armv7m_load_kernel(s->armv7m.cpu, machine->kernel_filename,
-                           0x10000000ULL, 256 * KiB);
+                           s->boot_base ? s->boot_base : 0x10000000ULL,
+                           256 * KiB);
     }
 
     stm32n6_apply_gpio_inputs(s);
@@ -1242,6 +1268,11 @@ static void stm32n6_machine_class_init(ObjectClass *oc, const void *data)
     mc->init = stm32n6_machine_init;
     mc->default_cpu_type = ARM_CPU_TYPE_NAME("cortex-m55");
     mc->max_cpus = 1;
+    /*
+     * All memories are fixed on-die blocks enumerated in n6_rams[];
+     * there is no board RAM DIMM for -m to size. default_ram_size 0
+     * keeps machine->ram_size unset, and init below rejects any -m.
+     */
     mc->default_ram_size = 0;
     object_class_property_add_str(oc, "gpio-input-file",
                                   stm32n6_get_gpio_input_file,
@@ -1292,5 +1323,3 @@ static const TypeInfo stm32n6_machine_types[] = {
 };
 
 DEFINE_TYPES(stm32n6_machine_types)
-
-
