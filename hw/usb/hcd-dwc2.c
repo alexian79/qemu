@@ -356,22 +356,17 @@ babble:
         }
     } else {
         intr |= pintr[stsidx];
-        if (p->packet.status == USB_RET_NAK &&
-            (eptype == USB_ENDPOINT_XFER_CONTROL ||
-             eptype == USB_ENDPOINT_XFER_BULK)) {
-            /*
-             * Real cores keep CHENA set and re-issue the token on a later
-             * (micro)frame; the guest then re-polls the channel.  We have no
-             * automatic re-issue, so report the NAK and halt the channel the
-             * same way real DWC2 silicon does when CHHLTD is unmasked: the
-             * driver sees NAK|CHHLTD, clears it and re-arms the channel.
-             */
-            intr |= HCINTMSK_CHHLTD;
-            done = true;
-        } else {
-            intr |= HCINTMSK_CHHLTD;
-            done = true;
-        }
+        /*
+         * A NAK on control/bulk must reach the driver through the
+         * channel-halted interrupt: real DWC2 silicon either keeps
+         * CHENA set and re-issues the token on a later (micro)frame,
+         * or -- with CHHLTD unmasked and no auto-re-issue, our model
+         * -- halts the channel so the driver sees NAK|CHHLTD, clears
+         * it and re-arms. This preserves upstream's single halted
+         * path; NAK status is reported through pintr[stsidx] above.
+         */
+        intr |= HCINTMSK_CHHLTD;
+        done = true;
     }
 
     usb_packet_cleanup(&p->packet);
