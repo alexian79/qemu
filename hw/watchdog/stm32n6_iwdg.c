@@ -185,7 +185,10 @@ static void stm32n6_iwdg_update(Stm32n6IwdgState *s, int64_t now)
 
     if (s->base_cnt == 0) {
         timer_del(s->timer);
-        qemu_system_reset_request(SHUTDOWN_CAUSE_GUEST_RESET);
+        if (!s->reset_fired) {
+            s->reset_fired = true;
+            qemu_system_reset_request(SHUTDOWN_CAUSE_GUEST_RESET);
+        }
         return;
     }
 
@@ -219,6 +222,7 @@ static void stm32n6_iwdg_reload(Stm32n6IwdgState *s, int64_t now)
     s->base_cnt = FIELD_EX32(s->regs[STM32N6_IWDG_RLR >> 2], IWDG_RLR, RL);
     s->base_ns = now;
     s->ewif_fired = false;
+    s->reset_fired = false;
     stm32n6_iwdg_reschedule(s, now);
 }
 
@@ -232,6 +236,7 @@ static void stm32n6_iwdg_start(Stm32n6IwdgState *s, int64_t now)
     s->base_cnt = FIELD_EX32(s->regs[STM32N6_IWDG_RLR >> 2], IWDG_RLR, RL);
     s->base_ns = now;
     s->ewif_fired = false;
+    s->reset_fired = false;
     stm32n6_iwdg_reschedule(s, now);
 }
 
@@ -389,6 +394,7 @@ static void stm32n6_iwdg_set_defaults(Stm32n6IwdgState *s)
     s->running = false;
     s->unlocked = false;
     s->ewif_fired = false;
+    s->reset_fired = false;
     s->sr = 0;
     /* Hardware reset values: PR 0 (/4), RLR 0xFFF, WINR 0xFFF, EWCR 0. */
     s->regs[STM32N6_IWDG_PR >> 2] = 0;
@@ -424,13 +430,14 @@ static int stm32n6_iwdg_post_load(void *opaque, int version_id)
 
 static const VMStateDescription vmstate_stm32n6_iwdg = {
     .name = TYPE_STM32N6_IWDG,
-    .version_id = 1,
+    .version_id = 2,
     .minimum_version_id = 1,
     .post_load = stm32n6_iwdg_post_load,
     .fields = (VMStateField[]) {
         VMSTATE_BOOL(running, Stm32n6IwdgState),
         VMSTATE_BOOL(unlocked, Stm32n6IwdgState),
         VMSTATE_BOOL(ewif_fired, Stm32n6IwdgState),
+        VMSTATE_BOOL_V(reset_fired, Stm32n6IwdgState, 2),
         VMSTATE_UINT32_ARRAY(regs, Stm32n6IwdgState,
                              STM32N6_IWDG_REG_COUNT),
         VMSTATE_UINT32(sr, Stm32n6IwdgState),

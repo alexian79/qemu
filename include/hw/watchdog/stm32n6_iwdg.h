@@ -76,6 +76,10 @@ struct Stm32n6IwdgState {
     bool running;
     bool unlocked;
     bool ewif_fired;
+    /* one reset request per underflow: real hardware holds the reset
+     * line until reload, QEMU cannot, so repeat requests are latched
+     * off and cleared by the next reload/start */
+    bool reset_fired;
 
     uint32_t regs[STM32N6_IWDG_REG_COUNT];
 
