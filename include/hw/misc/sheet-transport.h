@@ -34,6 +34,7 @@ typedef struct SheetDomain {
     bool pwm_level;
     double duty_avg;
     double w;           /* roller angular speed, rad/s */
+    double pu;          /* spring pinch rim surface speed, mm/s */
     bool manual;        /* panel raw duty/dir override */
     double p_duty;
     double p_dir;
@@ -57,6 +58,10 @@ struct SheetTransportState {
     uint32_t traction_mms2;     /* live nip accel cap (grip force limit) */
     uint32_t brake_mms2;        /* dead nip brake accel cap */
     uint32_t hold_mm_s;         /* stiction: stopped nips hold below this */
+    uint32_t pinch_grip_mms2;   /* sheet<->pinch interface accel limit,
+                                 * mu_p*N/m_sheet; 0 disables the nips */
+    uint32_t pinch_spin_mms2;   /* pinch rim accel while slipping,
+                                 * mu_p*N/m_pinch * geometry */
     bool sensor_ah[SHEET_SENSORS];
 
     /* media on the bed: index 0 = presented first (tail-most) */

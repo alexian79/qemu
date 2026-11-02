@@ -22,10 +22,19 @@
  * (traction-mm-s2); demand past the cap is slip. A stopped nip is a
  * shorted motor: regen-like drag toward zero (tau-brake-us,
  * brake-mm-s2) that also stiction-holds the media below hold-mm-s.
- * A live nip and a stopped nip pinching at once decelerate the sheet
- * while slip grows at both nips (jam), so the guest must hand domains
- * off while both still grip. A feeder assist carries the presented
- * sheet to the first nip; with no nip under it a sheet coasts.
+ * Each drive roller carries a passive pinch roller pressed onto the
+ * media by a spring: the pinch rim is its own state (pu), dragged by
+ * the sheet under it (else by the drive surface) at pinch-spin-mm-s2,
+ * and it pushes back on the sheet through its own friction budget
+ * pinch-grip-mm-s2 = mu_p*N/m_sheet. A freshly entered nip therefore
+ * has to spin its pinch up: transient drag while pu != v; steady
+ * grip costs nothing. A spring pinch never lifts, so pen-off gates
+ * the drive only, never the normal force. pinch-grip-mm-s2=0
+ * removes the pinches entirely (pre-pinch model). A live nip and a
+ * stopped nip pinching at once decelerate the sheet while slip grows
+ * at both nips (jam), so the guest must hand domains off while both
+ * still grip. A feeder assist carries the presented sheet to the
+ * first nip; with no nip under it a sheet coasts.
  *
  * The panel may freeze simulated time (cmd "freeze"): physics and the
  * virtual clock halt while telemetry keeps flowing, for plotting.
@@ -210,7 +219,8 @@ static bool st_active(const SheetTransportState *s)
         return true;
     }
     for (int i = 0; i < 2; i++) {
-        if (fabs(s->d[i].w) > 1e-3 || st_live(s, i)) {
+        if (fabs(s->d[i].w) > 1e-3 || fabs(s->d[i].pu) > 1e-3 ||
+            st_live(s, i)) {
             return true;
         }
     }
@@ -265,6 +275,14 @@ static void st_step(SheetTransportState *s, double dt)
                 f = -sh->v / (s->tau_brake_us / 1e6);
                 a += st_clamp(f, (double) s->brake_mms2);
             }
+            if (s->pinch_grip_mms2) {
+                /* spring pinch: interface friction toward the pinch
+                 * rim; zero once the rim has been spun up to the
+                 * sheet, full pinch-grip while it slips */
+                a += st_clamp((s->d[i].pu - sh->v) /
+                              (s->tau_grip_us / 1e6),
+                              (double) s->pinch_grip_mms2);
+            }
         }
         if (livec || deadc) {
             sh->v += a * dt;
@@ -295,6 +313,24 @@ static void st_step(SheetTransportState *s, double dt)
             if (f->v > l->v) {
                 l->v = f->v;
             }
+        }
+    }
+    /* passive pinch rims: dragged by the media they press (first
+     * sheet in the nip), else by the drive surface; slip is spent
+     * spinning the rim up at pinch-spin-mm-s2 */
+    if (s->pinch_grip_mms2) {
+        for (int i = 0; i < 2; i++) {
+            SheetDomain *d = &s->d[i];
+            double tgt = st_nip_u(s, i);
+
+            for (uint32_t k = 0; k < s->ns; k++) {
+                if (st_domain_contact(s, &s->sh[k], i)) {
+                    tgt = s->sh[k].v;
+                    break;
+                }
+            }
+            d->pu += st_clamp(tgt - d->pu,
+                              (double) s->pinch_spin_mms2 * dt);
         }
     }
     /* tail cleared the exit sensor: sheet gone */
@@ -467,11 +503,11 @@ static void st_send_tel(SheetTransportState *s)
 
         g_string_append_printf(g, "%s{\"en\":%d,\"dir\":%d,\"duty\":%.3f,"
                                "\"rpm\":%.0f,\"w\":%.2f,\"surface\":%.1f,"
-                               "\"contact\":%d,\"slip\":%.1f}",
+                               "\"contact\":%d,\"slip\":%.1f,\"pu\":%.1f}",
                                i ? "," : "", live ? 1 : 0, dir ? 1 : -1,
                                duty, d->w * 60.0 / (2.0 * M_PI), d->w,
                                d->w * s->roller_r_mm, cont[i] ? 1 : 0,
-                               slip[i]);
+                               slip[i], d->pu);
     }
     g_string_append(g, "],\"blocked\":[");
     for (int i = 0; i < SHEET_SENSORS; i++) {
@@ -718,6 +754,12 @@ static void st_realize(DeviceState *dev, Error **errp)
         error_setg(errp, "omega-max-milli and feed-mm-s-milli must be > 0");
         return;
     }
+    if (s->pinch_grip_mms2 && s->pinch_spin_mms2 == 0) {
+        error_setg(errp, "pinch-spin-mm-s2 must be > 0 when the "
+                   "pinches are enabled (a rim that can never spin "
+                   "up drags the media to a stop)");
+        return;
+    }
     s->rx = g_string_new("");
     s->timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, st_tick, s);
     s->panel_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, st_panel_tick, s);
@@ -774,6 +816,8 @@ static const VMStateInfo vmstate_info_st_double = {
 
 #define VMSTATE_ST_DOUBLE(_field, _state) \
     VMSTATE_SINGLE(_field, _state, 0, vmstate_info_st_double, double)
+#define VMSTATE_ST_DOUBLE_V(_field, _state, _v) \
+    VMSTATE_SINGLE(_field, _state, _v, vmstate_info_st_double, double)
 
 #define VMSTATE_ST_DOMAIN(_i)                                          \
     VMSTATE_BOOL(d[_i].en_level, SheetTransportState),                 \
@@ -783,7 +827,8 @@ static const VMStateInfo vmstate_info_st_double = {
     VMSTATE_ST_DOUBLE(d[_i].w, SheetTransportState),                   \
     VMSTATE_BOOL(d[_i].manual, SheetTransportState),                   \
     VMSTATE_ST_DOUBLE(d[_i].p_duty, SheetTransportState),              \
-    VMSTATE_ST_DOUBLE(d[_i].p_dir, SheetTransportState)
+    VMSTATE_ST_DOUBLE(d[_i].p_dir, SheetTransportState),               \
+    VMSTATE_ST_DOUBLE_V(d[_i].pu, SheetTransportState, 4)
 
 static const VMStateDescription vmstate_sheet_edge = {
     .name = "sheet-transport/sheet",
@@ -798,7 +843,7 @@ static const VMStateDescription vmstate_sheet_edge = {
 
 static const VMStateDescription vmstate_sheet_transport = {
     .name = "sheet-transport",
-    .version_id = 3,
+    .version_id = 4,
     .minimum_version_id = 2,
     .post_load = st_post_load,
     .fields = (const VMStateField[]) {
@@ -840,6 +885,10 @@ static const Property sheet_transport_properties[] = {
     DEFINE_PROP_UINT32("brake-mm-s2", SheetTransportState, brake_mms2,
                        15000),
     DEFINE_PROP_UINT32("hold-mm-s", SheetTransportState, hold_mm_s, 10),
+    DEFINE_PROP_UINT32("pinch-grip-mm-s2", SheetTransportState,
+                       pinch_grip_mms2, 3000),
+    DEFINE_PROP_UINT32("pinch-spin-mm-s2", SheetTransportState,
+                       pinch_spin_mms2, 30000),
     DEFINE_PROP_UINT32("omega-max-milli", SheetTransportState,
                        omega_max_milli, 100000),
     DEFINE_PROP_UINT32("feed-mm-s-milli", SheetTransportState,
