@@ -697,9 +697,17 @@ static void st_chr_event(void *opaque, QEMUChrEvent event)
     case CHR_EVENT_CLOSED:
         g_string_truncate(s->rx, 0);   /* no partial line for next client */
         timer_del(s->panel_timer);
-        /* a dropped panel gives up any raw drive it commanded */
+        /* a dropped panel gives up any raw drive AND external-physics
+         * ownership: without an injector the ext bed would never move and
+         * sensor bits would freeze at their last injected values */
         for (int i = 0; i < 2; i++) {
             s->d[i].manual = false;
+        }
+        if (s->ext) {
+            s->ext = false;
+            s->ext_bits = 0;
+            s->blocked = UINT32_MAX;   /* force a full re-assert */
+            st_emit_sensors(s);
         }
         st_wake(s);
         break;
