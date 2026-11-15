@@ -9,10 +9,12 @@
  * aliased at 0x00000000 for the non-secure view).
  *
  * Modeled devices: USARTs (console on USART1), GPIO ports A-H,
- * HPDMA1/GPDMA1, TIMx timers (TIM1-18, classic ST IP), LPTIM1-5,
- * IWDG/WWDG watchdogs, XSPI1-3, CSI, PWR, RCC, USB1 device controller
- * (+ CDC host proxy). Other peripherals respond as unimplemented
- * devices.
+ * HPDMA1/GPDMA1, TIMx timers (TIM1-18), LPTIM1-5, IWDG/WWDG,
+ * XSPI1-3, SPI1-6, I2C1-4, FDCAN1-3 + clock calibration unit,
+ * RTC, TAMP, CRC, RNG, DTS, VREFBUF, SDMMC1-2 + DLYB1-2, CSI,
+ * ADC1-2, PWR, RCC, EXTI, SYSCFG, USB1 device controller
+ * (+ CDC host proxy). Other peripheral windows decode as
+ * unimplemented devices.
  *
  * Machine property:
  *   gpio-input-file="path"  lines "PORT PIN VALUE" (e.g. "A 3 1")
@@ -56,6 +58,19 @@
 #include "hw/misc/unimp.h"
 #include "hw/misc/stm32n6_xspi.h"
 #include "hw/adc/stm32n6_adc.h"
+#include "hw/misc/stm32n6_exti.h"
+#include "hw/misc/stm32n6_syscfg.h"
+#include "hw/misc/stm32n6_crc.h"
+#include "hw/misc/stm32n6_rng.h"
+#include "hw/misc/stm32n6_dts.h"
+#include "hw/misc/stm32n6_vrefbuf.h"
+#include "hw/ssi/stm32n6_spi.h"
+#include "hw/i2c/stm32n6_i2c.h"
+#include "hw/misc/stm32n6_dlyb.h"
+#include "hw/misc/stm32n6_tamp.h"
+#include "hw/misc/stm32n6_fdcan.h"
+#include "hw/rtc/stm32n6_rtc.h"
+#include "hw/sd/stm32n6_sdmmc.h"
 #include "hw/core/clock.h"
 #include "hw/core/qdev-clock.h"
 #include "hw/core/qdev-properties.h"
@@ -119,18 +134,144 @@ typedef struct N6StubInfo {
     hwaddr size;
 } N6StubInfo;
 
+/*
+ * Every STM32N6 peripheral or reserved register window that no model
+ * claims, per RM0486 Table 3 (rows cross-checked against CMSIS
+ * stm32n657xx.h). Decoding them as unimplemented devices keeps guest
+ * probing from taking a precise bus fault; accesses log and read zero.
+ * Windows belonging to modeled devices are excluded, as are the RAM
+ * blocks (n6_rams), the FDCAN message RAM and the FMC/XSPI memory
+ * apertures. Window bounds come from the table row (ns_base..ns_end),
+ * with two adjustments: the EXTI row's 0x1000 bus slot is consumed by
+ * the modeled device, so the adjacent reserved stub starts above it;
+ * and "flash" has no base defined in CMSIS (controller registers
+ * absent), so it stays a 0x400 defensive placeholder fitted inside
+ * its reserved row, below GPION's base. The degenerate RM row at
+ * 0x40010000 (start > end, size 0) cannot be mapped and is skipped.
+ */
 static const N6StubInfo n6_stubs[] = {
-    /* bases verified against CMSIS stm32n657xx.h; "flash" has no base
-     * defined in that header (controller registers absent) so its
-     * window is a defensive placeholder, not a mapping claim */
-    { "exti",   0x46025000, 0x1000 },
-    { "syscfg", 0x46008000, 0x1000 },
-    { "flash",  0x46023000, 0x1000 },
-    { "ramcfg", 0x42023000, 0x1000 },
-    { "dcmipp", 0x48002000, 0x1000 },
-    { "dcmi",   0x48028400, 0x1000 },
-    { "xspim",  0x4802b400, 0x400 },
-    { "dbgmcu", 0x44001000, 0x800 },
+    /* APB1 */
+    { "reserved1",   0x40002800,  0x400 },
+    { "spdifrx",     0x40004000,  0x400 },
+    { "i3c1",        0x40006000,  0x400 },
+    { "i3c2",        0x40006400,  0x400 },
+    { "reserved2",   0x40006800, 0x1000 },
+    { "reserved3",   0x40008000, 0x1400 },
+    { "mdios",       0x40009400,  0x400 },
+    { "reserved4",   0x40009800,  0x800 },
+    { "reserved5",   0x4000ac00, 0x1400 },
+    { "reserved6",   0x4000ec00, 0x1000 },
+    { "ucpd",        0x4000fc00,  0x400 },
+    /* AHB1 */
+    { "reserved49",  0x40020000, 0x1000 },
+    { "reserved7",   0x40022400, 0xddc00 },
+    { "reserved8",   0x40100000, 0x88000 },
+    /* APB2 */
+    { "reserved9",   0x42000800,  0x800 },
+    { "reserved10",  0x42002000, 0x1000 },
+    { "reserved11",  0x42003800,  0x400 },
+    { "reserved12",  0x42005400,  0x400 },
+    { "sai1",        0x42005800,  0x400 },
+    { "sai2",        0x42005c00,  0x400 },
+    { "reserved13",  0x42006000, 0x2000 },
+    { "reserved14",  0x42008000, 0x8000 },
+    /* AHB2 */
+    { "reserved15",  0x42020000, 0x3000 },
+    { "ramcfg",      0x42023000, 0x1000 },
+    { "reserved16",  0x42024000, 0x1000 },
+    { "mdf1",        0x42025000, 0x1000 },
+    { "adf1",        0x42026000, 0x1000 },
+    { "reserved17",  0x42027000, 0x19000 },
+    /* APB3 */
+    { "daprom",      0x44000000, 0x1000 }, /* DAP ROM table */
+    { "dbgmcu",      0x44001000, 0x1000 },
+    { "dftapb",      0x44002000,  0x400 }, /* DFT APB registers */
+    { "reserved18",  0x44002400, 0xdc00 },
+    /* AHB3 */
+    { "hash",        0x44020400,  0x400 },
+    { "cryp1",       0x44020800,  0x400 },
+    { "reserved19",  0x44020c00,  0x400 },
+    { "saes",        0x44021000,  0x400 },
+    { "reserved20",  0x44021400,  0xc00 },
+    { "pka",         0x44022000, 0x2000 }, /* PKA regs + RAM window */
+    { "rifsc",       0x44024000, 0x1000 },
+    { "iac",         0x44025000,  0x400 },
+    { "reserved21",  0x44025400,  0xc00 },
+    { "risaf1",      0x44026000, 0x1000 },
+    { "risaf2",      0x44027000, 0x1000 },
+    { "risaf3",      0x44028000, 0x1000 },
+    { "risaf4",      0x44029000, 0x1000 },
+    { "risaf5",      0x4402a000, 0x1000 },
+    { "risaf6",      0x4402b000, 0x1000 },
+    { "risaf7",      0x4402c000, 0x1000 },
+    { "risaf8",      0x4402d000, 0x1000 },
+    { "risaf9",      0x4402e000, 0x1000 },
+    { "reserved22",  0x4402f000, 0x1000 },
+    { "risaf11",     0x44030000, 0x1000 },
+    { "risaf12",     0x44031000, 0x1000 },
+    { "risaf13",     0x44032000, 0x1000 },
+    { "risaf14",     0x44033000, 0x1000 },
+    { "risaf15",     0x44034000, 0x1000 },
+    { "risaf21",     0x44035000, 0x1000 },
+    { "risaf22",     0x44036000, 0x1000 },
+    { "risaf23",     0x44037000, 0x1000 },
+    { "reserved23",  0x44038000, 0x8000 },
+    /* APB4 */
+    { "reserved24",  0x46000000,  0x800 },
+    { "hdp",         0x46000800,  0x400 },
+    { "reserved25",  0x46001000,  0x400 },
+    { "reserved26",  0x46001800,  0x400 },
+    { "reserved27",  0x46002000,  0x400 },
+    { "reserved28",  0x46003400,  0x800 },
+    { "reserved29",  0x46004c00, 0x3400 },
+    { "bsec",        0x46009000, 0x1000 },
+    { "reserved30",  0x4600b000, 0x1000 },
+    { "reserved31",  0x4600c000, 0x4000 },
+    /* AHB4 */
+    { "reserved32",  0x46022000, 0x1000 },
+    { "flash",       0x46023000,  0x400 },
+    { "gpion",       0x46023400,  0x400 },
+    { "gpioo",       0x46023800,  0x400 },
+    { "gpiop",       0x46023c00,  0x400 },
+    { "gpioq",       0x46024000,  0x400 },
+    { "reserved33",  0x46024400,  0x400 },
+    { "reserved34",  0x46026000, 0x2000 }, /* row above EXTI's slot */
+    { "reserved35",  0x4602a000, 0x6000 },
+    /* APB5 */
+    { "reserved36",  0x48000000, 0x1000 },
+    { "ltdc",        0x48001000, 0x1000 },
+    { "dcmipp",      0x48002000, 0x1000 },
+    { "reserved37",  0x48003000, 0x1000 },
+    { "gfxtim",      0x48004000, 0x1000 },
+    { "venc",        0x48005000, 0x1000 },
+    { "reserved38",  0x48008000, 0x8000 },
+    /* AHB5 */
+    { "dma2d",       0x48021000, 0x1000 },
+    { "reserved39",  0x48022000, 0x1000 },
+    { "jpeg",        0x48023000, 0x1000 },
+    { "fmc",         0x48024000, 0x1000 }, /* regs only; aperture 0x60000000 */
+    { "reserved40",  0x48026000,  0x400 }, /* XSPI1 delay block */
+    { "pssi",        0x48026400,  0x400 },
+    { "dcmi",        0x48028400,  0x400 },
+    { "reserved41",  0x48028800, 0x1800 },
+    { "reserved42",  0x4802b000,  0x400 }, /* XSPI2 delay block */
+    { "xspim",       0x4802b400,  0x400 },
+    { "mce1",        0x4802b800,  0x400 },
+    { "mce2",        0x4802bc00,  0x400 },
+    { "mce3",        0x4802c000,  0x400 },
+    { "reserved43",  0x4802c400,  0xc00 },
+    { "mce4",        0x4802e000,  0x400 },
+    { "reserved44",  0x4802e400, 0x1c00 },
+    { "gfxmmu",      0x48030000, 0x4000 },
+    { "gpu2d",       0x48034000, 0x1000 },
+    { "icache",      0x48035000,  0x400 },
+    { "reserved45",  0x48035400,  0xc00 },
+    { "eth1",        0x48036000, 0x1400 },
+    { "reserved46",  0x48037400,  0x400 },
+    { "reserved47",  0x480c0400, 0x1f800 },
+    { "cacheaxi",    0x480dfc00,  0x400 },
+    { "npu",         0x480e0000, 0x20000 },
+    { "reserved48",  0x48100000, 0x20000 },
 };
 
 static const struct GpioMap {
@@ -171,6 +312,30 @@ static const struct GpioMap {
 #define N6_WWDG_BASE    0x40002C00
 #define N6_WWDG_IRQ     19
 
+#define N6_EXTI_BASE    0x46025000
+#define N6_EXTI_IRQ     20   /* EXTI0..EXTI15 -> 20..35 */
+
+#define N6_RTC_BASE     0x46004000
+#define N6_RTC_IRQ      16   /* RTC_IRQn   <- "irq" line 0 (nonsecure) */
+#define N6_RTC_S_IRQ    10   /* RTC_S_IRQn <- "irq" line 1 (secure)    */
+#define N6_TAMP_BASE    0x46004400
+#define N6_TAMP_IRQ     11   /* TAMP_IRQn: both pending views OR here */
+
+#define N6_SDMMC1_BASE  0x48027000
+#define N6_SDMMC2_BASE  0x48026800
+#define N6_DLYB1_BASE   0x48028000  /* delay block of SDMMC1 */
+#define N6_DLYB2_BASE   0x48026C00  /* delay block of SDMMC2 */
+#define N6_SDMMC1_IRQ   174
+#define N6_SDMMC2_IRQ   175
+
+#define N6_FDCAN1_BASE  0x4000A000
+#define N6_FDCAN2_BASE  0x4000A400
+#define N6_FDCAN_CCU_BASE 0x4000A800
+#define N6_FDCAN_RAM_BASE 0x4000C000 /* shared message RAM, 10 KiB */
+#define N6_FDCAN3_BASE  0x4000E800
+#define N6_FDCAN1_IRQ0  180  /* fdcanN_intr0/1_it -> 180..185 */
+#define N6_FDCAN_CCU_IRQ 186 /* FDCAN_CU_IRQn */
+
 static const struct XspiMap {
     hwaddr regs_base;  /* non-secure register block */
     hwaddr mem_base;   /* memory-mapped aperture */
@@ -190,6 +355,33 @@ static void map_secure_alias(STM32N6MachineState *s, const char *name,
                              memory_region_size(mr));
     memory_region_add_subregion(get_system_memory(),
                                 ns_base + STM32N6_ALIAS_OFFSET, alias);
+}
+
+/*
+ * Map a device MMIO region at its non-secure base plus the secure
+ * alias, topping the bus slot up with an unimplemented device when the
+ * modeled register block is smaller than the slot the bus assigns it
+ * (DTS decodes a 0x200 block in a 0x1000 window, VREFBUF 0x100 in
+ * 0x400) so the whole window keeps answering, as it did while these
+ * windows were plain unimplemented stubs.
+ */
+static void map_mmio_window(STM32N6MachineState *s, const char *name,
+                            SysBusDevice *sbd, hwaddr base, hwaddr window)
+{
+    MemoryRegion *mr = sysbus_mmio_get_region(sbd, 0);
+    hwaddr size = memory_region_size(mr);
+
+    sysbus_mmio_map(sbd, 0, base);
+    map_secure_alias(s, name, mr, base);
+    if (window > size) {
+        g_autofree char *pad = g_strdup_printf("%s-pad", name);
+        g_autofree char *pads = g_strdup_printf("%s-pads", name);
+
+        create_unimplemented_device(pad, base + size, window - size);
+        create_unimplemented_device(pads,
+                                    base + size + STM32N6_ALIAS_OFFSET,
+                                    window - size);
+    }
 }
 
 static void stm32n6_apply_gpio_inputs(STM32N6MachineState *s)
@@ -820,12 +1012,21 @@ static void create_pwr(STM32N6MachineState *s)
 {
     DeviceState *dev = qdev_new(TYPE_STM32N6_PWR);
     SysBusDevice *sbd;
+    MemoryRegion *block;
 
     sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
     sbd = SYS_BUS_DEVICE(dev);
-    sysbus_mmio_map(sbd, 0, N6_PWR_BASE);
-    map_secure_alias(s, "stm32n6.pwr", sysbus_mmio_get_region(sbd, 0),
-                     N6_PWR_BASE);
+    /*
+     * Decode only the real 0x400 PWR slot (CMSIS PWR_TypeDef ends at
+     * PRIVCFGR 0x074; CRC_BASE is 0x46024c00), even though the model's
+     * register array spans 0x800: mapping it whole would shadow the
+     * CRC window.
+     */
+    block = g_new(MemoryRegion, 1);
+    memory_region_init_alias(block, OBJECT(s), "stm32n6.pwr",
+                             sysbus_mmio_get_region(sbd, 0), 0, 0x400);
+    memory_region_add_subregion(get_system_memory(), N6_PWR_BASE, block);
+    map_secure_alias(s, "stm32n6.pwr.sec", block, N6_PWR_BASE);
 }
 
 static void create_rcc(STM32N6MachineState *s)
@@ -841,6 +1042,137 @@ static void create_rcc(STM32N6MachineState *s)
     qdev_connect_gpio_out_named(dev, STM32N6_RCC_IRQ_NAME, 0,
                                 qdev_get_gpio_in(DEVICE(&s->armv7m),
                                                  N6_RCC_IRQ));
+}
+
+/*
+ * SPI1..6 and I2C1..4: one model instance per peripheral, "instance"
+ * selects the RM0486 table 657 feature set (SPI4/5: 8-byte FIFOs,
+ * 16-bit data) and only the log message (I2C).
+ */
+static const struct SpiMap {
+    hwaddr base;   /* non-secure register block */
+    int irq;       /* SPIx_IRQn */
+} n6_spis[] = {
+    { 0x42003000, 153 },  /* SPI1 */
+    { 0x40003800, 154 },  /* SPI2 */
+    { 0x40003c00, 155 },  /* SPI3 */
+    { 0x42003400, 156 },  /* SPI4 */
+    { 0x42005000, 157 },  /* SPI5 */
+    { 0x46001400, 158 },  /* SPI6 */
+};
+
+static const struct I2cMap {
+    hwaddr base;
+    int ev_irq;    /* I2Cx_EV_IRQn */
+    int er_irq;    /* I2Cx_ER_IRQn */
+} n6_i2cs[] = {
+    { 0x40005400, 100, 101 },  /* I2C1 */
+    { 0x40005800, 102, 103 },  /* I2C2 */
+    { 0x40005c00, 104, 105 },  /* I2C3 */
+    { 0x46001c00, 106, 107 },  /* I2C4 */
+};
+
+/*
+ * Single-instance register blocks: SYSCFG, CRC and VREFBUF have no
+ * interrupt at all (RM0486 ch. 16, 26, 34), RNG drives RNG_IRQn (40)
+ * and DTS drives DTS_IRQn (2); both interrupting models name their
+ * output "irq".
+ */
+static const struct RegBlock {
+    const char *name;
+    const char *type;
+    hwaddr base;
+    hwaddr window;   /* bus slot; pads a smaller modeled block */
+    int irq;         /* NVIC line, -1 when the block has no interrupt */
+} n6_regblocks[] = {
+    { "stm32n6.syscfg",  TYPE_STM32N6_SYSCFG,  0x46008000, 0x1000,  -1 },
+    { "stm32n6.crc",     TYPE_STM32N6_CRC,     0x46024c00,  0x400,  -1 },
+    { "stm32n6.rng",     TYPE_STM32N6_RNG,     0x44020000,  0x400,   40 },
+    { "stm32n6.dts",     TYPE_STM32N6_DTS,     0x4600a000, 0x1000,    2 },
+    { "stm32n6.vrefbuf", TYPE_STM32N6_VREFBUF, 0x46003c00,  0x400,   -1 },
+};
+
+/*
+ * EXTI replaces the old unimplemented window (its 0x1000 slot is kept,
+ * CMSIS bounds are 0x46025000..0x460253ff and the rest of the slot is
+ * reserved). Lines 0..15 are the configurable events and drive NVIC
+ * 20..35 (EXTI0_IRQn..EXTI15_IRQn). The 96 "in" event inputs stay
+ * unwired for now: the model consumes already-muxed events, so feeding
+ * it from the GPIO/EXTICR mux is a later pass.
+ */
+static void create_exti(STM32N6MachineState *s)
+{
+    DeviceState *dev = qdev_new(TYPE_STM32N6_EXTI);
+    SysBusDevice *sbd;
+
+    sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
+    sbd = SYS_BUS_DEVICE(dev);
+    map_mmio_window(s, "stm32n6.exti", sbd, N6_EXTI_BASE,
+                    STM32N6_EXTI_MMIO_SIZE);
+    for (int i = 0; i < STM32N6_EXTI_NUM_IRQS; i++) {
+        qdev_connect_gpio_out_named(dev, STM32N6_EXTI_IRQ_NAME, i,
+                                    qdev_get_gpio_in(DEVICE(&s->armv7m),
+                                                     N6_EXTI_IRQ + i));
+    }
+}
+
+static void create_regblocks(STM32N6MachineState *s)
+{
+    for (int i = 0; i < ARRAY_SIZE(n6_regblocks); i++) {
+        const struct RegBlock *b = &n6_regblocks[i];
+        DeviceState *dev = qdev_new(b->type);
+        SysBusDevice *sbd;
+
+        sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
+        sbd = SYS_BUS_DEVICE(dev);
+        map_mmio_window(s, b->name, sbd, b->base, b->window);
+        if (b->irq >= 0) {
+            qdev_connect_gpio_out_named(dev, "irq", 0,
+                                        qdev_get_gpio_in(DEVICE(&s->armv7m),
+                                                         b->irq));
+        }
+    }
+}
+
+static void create_spis(STM32N6MachineState *s)
+{
+    for (int i = 0; i < ARRAY_SIZE(n6_spis); i++) {
+        const struct SpiMap *m = &n6_spis[i];
+        g_autofree char *name = g_strdup_printf("stm32n6.spi%d", i + 1);
+        DeviceState *dev = qdev_new(TYPE_STM32N6_SPI);
+        SysBusDevice *sbd;
+
+        qdev_prop_set_uint8(dev, "instance", i + 1);
+        sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
+        sbd = SYS_BUS_DEVICE(dev);
+        map_mmio_window(s, name, sbd, m->base, STM32N6_SPI_MMIO_SIZE);
+        qdev_connect_gpio_out_named(dev, "irq", 0,
+                                    qdev_get_gpio_in(DEVICE(&s->armv7m),
+                                                     m->irq));
+    }
+}
+
+static void create_i2cs(STM32N6MachineState *s)
+{
+    for (int i = 0; i < ARRAY_SIZE(n6_i2cs); i++) {
+        const struct I2cMap *m = &n6_i2cs[i];
+        g_autofree char *name = g_strdup_printf("stm32n6.i2c%d", i + 1);
+        DeviceState *dev = qdev_new(TYPE_STM32N6_I2C);
+        SysBusDevice *sbd;
+
+        qdev_prop_set_uint8(dev, "instance", i + 1);
+        sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
+        sbd = SYS_BUS_DEVICE(dev);
+        map_mmio_window(s, name, sbd, m->base, STM32N6_I2C_MMIO_SIZE);
+        qdev_connect_gpio_out_named(dev, STM32N6_I2C_IRQ_NAME,
+                                    STM32N6_I2C_IRQ_EVENT,
+                                    qdev_get_gpio_in(DEVICE(&s->armv7m),
+                                                     m->ev_irq));
+        qdev_connect_gpio_out_named(dev, STM32N6_I2C_IRQ_NAME,
+                                    STM32N6_I2C_IRQ_ERROR,
+                                    qdev_get_gpio_in(DEVICE(&s->armv7m),
+                                                     m->er_irq));
+    }
 }
 
 /*
@@ -997,6 +1329,177 @@ static void create_adcs(STM32N6MachineState *s)
                           qdev_get_gpio_in(DEVICE(&s->armv7m), N6_ADC12_IRQ));
 }
 
+/*
+ * RTC and TAMP on APB4 (backup domain). CMSIS stm32n657xx.h splits the
+ * RTC event flags over two NVIC lines: RTC_IRQn 16 carries the
+ * nonsecure view (model "irq" line 0), RTC_S_IRQn 10 the secure one
+ * (line 1). TAMP has both views too but only a single TAMP_IRQn 11, so
+ * its two lines go through an OR aggregator, as the ADC pair does.
+ * The RTC "ts" timestamp pin and the seven TAMP tamper inputs have no
+ * board driver and stay unconnected.
+ */
+static void create_rtc_tamp(STM32N6MachineState *s)
+{
+    DeviceState *rtc = qdev_new(TYPE_STM32N6_RTC);
+    DeviceState *tamp = qdev_new(TYPE_STM32N6_TAMP);
+    DeviceState *orirq;
+    SysBusDevice *sbd;
+
+    sysbus_realize_and_unref(SYS_BUS_DEVICE(rtc), &error_fatal);
+    sbd = SYS_BUS_DEVICE(rtc);
+    map_mmio_window(s, "stm32n6.rtc", sbd, N6_RTC_BASE,
+                    STM32N6_RTC_MMIO_SIZE);
+    qdev_connect_gpio_out_named(rtc, STM32N6_RTC_IRQ_NAME,
+                                STM32N6_RTC_IRQ_NONSECURE,
+                                qdev_get_gpio_in(DEVICE(&s->armv7m),
+                                                 N6_RTC_IRQ));
+    qdev_connect_gpio_out_named(rtc, STM32N6_RTC_IRQ_NAME,
+                                STM32N6_RTC_IRQ_SECURE,
+                                qdev_get_gpio_in(DEVICE(&s->armv7m),
+                                                 N6_RTC_S_IRQ));
+
+    sysbus_realize_and_unref(SYS_BUS_DEVICE(tamp), &error_fatal);
+    sbd = SYS_BUS_DEVICE(tamp);
+    map_mmio_window(s, "stm32n6.tamp", sbd, N6_TAMP_BASE,
+                    STM32N6_TAMP_MMIO_SIZE);
+
+    orirq = qdev_new(TYPE_OR_IRQ);
+    qdev_prop_set_uint32(orirq, "num-lines", STM32N6_TAMP_IRQ_COUNT);
+    qdev_realize_and_unref(orirq, NULL, &error_fatal);
+    for (int i = 0; i < STM32N6_TAMP_IRQ_COUNT; i++) {
+        qdev_connect_gpio_out_named(tamp, STM32N6_TAMP_IRQ_NAME, i,
+                                    qdev_get_gpio_in(orirq, i));
+    }
+    qdev_connect_gpio_out(orirq, 0,
+                          qdev_get_gpio_in(DEVICE(&s->armv7m), N6_TAMP_IRQ));
+}
+
+/*
+ * SDMMC1/2 with their receive delay blocks DLYBSD1/DLYBSD2 on AHB5
+ * (RM0486 ch. 30/31). Every controller is realized with its real
+ * "sd-bus" SDBus child but no card is attached: the model then answers
+ * a probing guest with the documented cardless timeouts instead of
+ * hanging. The DLYB has no interrupt at all.
+ *
+ * The RM bus slot of SDMMC1 is the 4 KiB row 0x48027000..0x48027fff
+ * while the register block decodes 0x400 (FIFO ends at 0x0bc), so its
+ * slot is topped up to DLYBSD1 at 0x48028000; SDMMC2's 1 KiB row is
+ * covered by the modeled block itself.
+ */
+static const struct SdmmcMap {
+    hwaddr sdmmc_base;   /* SDMMCx register block       */
+    hwaddr window;       /* bus slot: SDMMC1 0x1000, SDMMC2 0x400 */
+    hwaddr dlyb_base;    /* paired DLYBSDx              */
+    int irq;             /* SDMMCx_IRQn                 */
+} n6_sdmms[] = {
+    { N6_SDMMC1_BASE, 0x1000, N6_DLYB1_BASE, N6_SDMMC1_IRQ },
+    { N6_SDMMC2_BASE,  0x400, N6_DLYB2_BASE, N6_SDMMC2_IRQ },
+};
+
+static void create_sdmms(STM32N6MachineState *s)
+{
+    for (int i = 0; i < ARRAY_SIZE(n6_sdmms); i++) {
+        const struct SdmmcMap *m = &n6_sdmms[i];
+        g_autofree char *sdname = g_strdup_printf("stm32n6.sdmmc%d", i + 1);
+        g_autofree char *dlname = g_strdup_printf("stm32n6.dlyb%d", i + 1);
+        DeviceState *sd = qdev_new(TYPE_STM32N6_SDMMC);
+        DeviceState *dl = qdev_new(TYPE_STM32N6_DLYB);
+        SysBusDevice *sbd;
+
+        qdev_prop_set_uint8(sd, "instance", i + 1);
+        sysbus_realize_and_unref(SYS_BUS_DEVICE(sd), &error_fatal);
+        sbd = SYS_BUS_DEVICE(sd);
+        map_mmio_window(s, sdname, sbd, m->sdmmc_base, m->window);
+        qdev_connect_gpio_out_named(sd, STM32N6_SDMMC_IRQ_NAME, 0,
+                                    qdev_get_gpio_in(DEVICE(&s->armv7m),
+                                                     m->irq));
+
+        qdev_prop_set_uint8(dl, "instance", i + 1);
+        sysbus_realize_and_unref(SYS_BUS_DEVICE(dl), &error_fatal);
+        map_mmio_window(s, dlname, SYS_BUS_DEVICE(dl), m->dlyb_base,
+                        STM32N6_DLYB_MMIO_SIZE);
+    }
+}
+
+/*
+ * FDCAN1/2/3 plus the clock calibration unit (RM0486 ch. 71). The three
+ * controllers share one 10 KiB message RAM which has its own window
+ * (0x4000c000..0x4000e7ff, between FDCAN2/CCU and FDCAN3): FDCAN1 owns
+ * it, so it is created and realized first and every slave is wired to
+ * that RAM with stm32n6_fdcan_share_message_ram() before its realize
+ * (an instance 2/3 without the wiring fails to realize). Interrupt
+ * lines follow CMSIS: fdcanN_intr0_it / fdcanN_intr1_it are the model's
+ * "irq" lines 0/1 and map to 180..185, the CCU to FDCAN_CU_IRQn 186.
+ */
+static const struct FdcanMap {
+    hwaddr base;
+    const char *name;
+    int irq0;    /* fdcanN_intr0_it */
+    int irq1;    /* fdcanN_intr1_it */
+} n6_fdcans[] = {
+    { N6_FDCAN1_BASE, "stm32n6.fdcan1", N6_FDCAN1_IRQ0,
+      N6_FDCAN1_IRQ0 + 1 },
+    { N6_FDCAN2_BASE, "stm32n6.fdcan2", N6_FDCAN1_IRQ0 + 2,
+      N6_FDCAN1_IRQ0 + 3 },
+    { N6_FDCAN3_BASE, "stm32n6.fdcan3", N6_FDCAN1_IRQ0 + 4,
+      N6_FDCAN1_IRQ0 + 5 },
+};
+
+static void create_fdcans(STM32N6MachineState *s)
+{
+    DeviceState *master = NULL;
+    MemoryRegion *ram;
+    DeviceState *ccu = qdev_new(TYPE_STM32N6_FDCAN_CCU);
+
+    for (int i = 0; i < ARRAY_SIZE(n6_fdcans); i++) {
+        const struct FdcanMap *m = &n6_fdcans[i];
+        DeviceState *dev = qdev_new(TYPE_STM32N6_FDCAN);
+        SysBusDevice *sbd;
+
+        qdev_prop_set_uint8(dev, "instance", i + 1);
+        if (i > 0) {
+            stm32n6_fdcan_share_message_ram(STM32N6_FDCAN(master),
+                                            STM32N6_FDCAN(dev));
+        }
+        sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
+        sbd = SYS_BUS_DEVICE(dev);
+        map_mmio_window(s, m->name, sbd, m->base, STM32N6_FDCAN_MMIO_SIZE);
+        qdev_connect_gpio_out_named(dev, STM32N6_FDCAN_IRQ_NAME, 0,
+                                    qdev_get_gpio_in(DEVICE(&s->armv7m),
+                                                     m->irq0));
+        qdev_connect_gpio_out_named(dev, STM32N6_FDCAN_IRQ_NAME, 1,
+                                    qdev_get_gpio_in(DEVICE(&s->armv7m),
+                                                     m->irq1));
+        if (i == 0) {
+            master = dev;
+        }
+    }
+
+    /*
+     * The shared message RAM is not part of any controller window: map
+     * the master's RAM region in its own aperture, plus the secure
+     * alias like every other register block here.
+     */
+    ram = stm32n6_fdcan_message_ram_region(STM32N6_FDCAN(master));
+    g_assert(ram);
+    {
+        MemoryRegion *blk = g_new(MemoryRegion, 1);
+
+        memory_region_init_alias(blk, OBJECT(s), "stm32n6.fdcan.ram",
+                                 ram, 0, memory_region_size(ram));
+        memory_region_add_subregion(get_system_memory(), N6_FDCAN_RAM_BASE,
+                                    blk);
+        map_secure_alias(s, "stm32n6.fdcan.sec", blk, N6_FDCAN_RAM_BASE);
+    }
+
+    sysbus_realize_and_unref(SYS_BUS_DEVICE(ccu), &error_fatal);
+    map_mmio_window(s, "stm32n6.fdcanccu", SYS_BUS_DEVICE(ccu),
+                    N6_FDCAN_CCU_BASE, STM32N6_FDCAN_CCU_MMIO_SIZE);
+    qdev_connect_gpio_out_named(ccu, STM32N6_FDCAN_CCU_IRQ_NAME, 0,
+                                qdev_get_gpio_in(DEVICE(&s->armv7m),
+                                                 N6_FDCAN_CCU_IRQ));
+}
+
 static void stm32n6_machine_init(MachineState *machine)
 {
     STM32N6MachineState *s = STM32N6_MACHINE(machine);
@@ -1053,12 +1556,12 @@ static void stm32n6_machine_init(MachineState *machine)
 
     for (int i = 0; i < ARRAY_SIZE(n6_stubs); i++) {
         const N6StubInfo *st = &n6_stubs[i];
-        char *sname = g_strdup_printf("stm32n6.%s-s", st->name);
+        g_autofree char *name = g_strdup_printf("stm32n6.%s", st->name);
+        g_autofree char *sname = g_strdup_printf("stm32n6.%s-s", st->name);
 
-        create_unimplemented_device(st->name, st->base, st->size);
+        create_unimplemented_device(name, st->base, st->size);
         create_unimplemented_device(sname, st->base + STM32N6_ALIAS_OFFSET,
                                     st->size);
-        g_free(sname);
     }
 
     for (int i = 0; i < ARRAY_SIZE(n6_usarts); i++) {
@@ -1092,7 +1595,14 @@ static void stm32n6_machine_init(MachineState *machine)
     create_csi(s);
     create_pwr(s);
     create_rcc(s);
+    create_exti(s);
+    create_regblocks(s);
+    create_spis(s);
+    create_i2cs(s);
     create_adcs(s);
+    create_rtc_tamp(s);
+    create_sdmms(s);
+    create_fdcans(s);
     {
         N6MotorSpec motor;
         N6TransportSpec trans;

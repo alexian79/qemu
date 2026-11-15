@@ -108,6 +108,19 @@ config STM32N6
     select STM32N6_IWDG
     select STM32N6_WWDG
     select STM32N6_ADC
+    select STM32N6_EXTI
+    select STM32N6_SYSCFG
+    select STM32N6_CRC
+    select STM32N6_RNG
+    select STM32N6_DTS
+    select STM32N6_VREFBUF
+    select STM32N6_SPI
+    select STM32N6_I2C
+    select STM32N6_RTC
+    select STM32N6_TAMP
+    select STM32N6_SDMMC
+    select STM32N6_DLYB
+    select STM32N6_FDCAN
     select OR_IRQ
     select PWM_MOTOR
     select SHEET_TRANSPORT

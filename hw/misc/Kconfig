@@ -324,3 +324,30 @@ config STM32N6_RCC
 
 config STM32N6_USBPHYC
     bool
+
+config STM32N6_EXTI
+    bool
+
+config STM32N6_SYSCFG
+    bool
+
+config STM32N6_CRC
+    bool
+
+config STM32N6_RNG
+    bool
+
+config STM32N6_DTS
+    bool
+
+config STM32N6_VREFBUF
+    bool
+
+config STM32N6_TAMP
+    bool
+
+config STM32N6_DLYB
+    bool
+
+config STM32N6_FDCAN
+    bool
