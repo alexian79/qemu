@@ -63,40 +63,44 @@
  *     by itself.
  *   - Message RAM sections (filters, Rx FIFOs, Rx buffers, Tx buffers,
  *     Tx event FIFO) live in the shared RAM and follow the Bosch M_CAN
- *     element layouts; the controller reads/writes them directly.
+ *     element layouts; configured start addresses are 32-bit word
+ *     addresses (only bits 15:2 evaluated, RM 71.4.3) and the controller
+ *     reads/writes elements directly.
  *   - Timestamp counter (TSCC.TSS = 01) and timeout counter (TOCC) run on
  *     QEMU_CLOCK_VIRTUAL with the period derived from NBTP/DBTP and TSCC.
- *     TSS = 10 (external TIM3 timestamp) is not fed by TIM3: TSCV then
- *     just reads back whatever was written to it.
+ *     TSS = 10 (external TIM3 timestamp) is not fed by TIM3: TSCV reads 0
+ *     and writes to TSCV have no impact.
  *   - TTCAN (ISO 11898-4) protocol behaviour is NOT modelled; the TT
- *     registers are plain R/W storage with the documented reset values
- *     (TTTMK, TTIR/TTOST read as stored, TTGTP preset is not applied).
- *   - Undocumented bits are stored raw; reads mask them to the CMSIS
- *     field spans. A write to a reserved offset sets IR.ARA.
+ *     configuration registers are masked storage protected by CCE&&INIT,
+ *     the status registers are read-only with the documented reset values
+ *     (TTTS resets to 0; TTGTP preset is not applied).
+ *   - Reserved bits are masked out on write and read (CMSIS/RM field
+ *     spans). A write to a reserved offset sets IR.ARA.
  *
  * Controller register map (all 32-bit, offsets from the instance base):
  *   CREL   0x000 RO 0x32141218      NBTP   0x01C RW* 0x06000A03
  *   ENDN   0x004 RO 0x87654321      TSCC   0x020 RW* 0x00000000
- *   DBTP   0x00C RW* 0x00000A33     TSCV   0x024 RW  (TSS=00/11 reads 0)
- *   TEST   0x010 RW (CCCR.TEST)     TOCC   0x028 RW* 0xFFFF0000 (ETOC any)
- *   RWD    0x014 RW 0               TOCV   0x02C RW (reads live counter)
+ *   DBTP   0x00C RW* 0x00000A33     TSCV   0x024 RW  (write resets internal counter; TSS=10 ignored)
+ *   TEST   0x010 RW (CCCR.TEST)     TOCC   0x028 RW* 0xFFFF0000 (all fields protected)
+ *   RWD    0x014 RW* 0              TOCV   0x02C RW (presets TOP, live counter)
  *   CCCR   0x018 RW 0x00000001      TDCR   0x048 RW* 0
  *   ECR    0x040 RO (CEL reset-on-read)
  *   PSR    0x044 RO (LEC/DLEC set-to-7 on read, REDL/RBRS/RESI reset)
  *   IR     0x050 w1c                IE     0x054 RW
  *   ILS    0x058 RW                 ILE    0x05C RW (2 bits)
- *   GFC    0x080 RW                 SIDFC  0x084 RW* XIDFC 0x088 RW*
+ *   GFC    0x080 RW*                SIDFC  0x084 RW* XIDFC 0x088 RW*
  *   XIDAM  0x090 RW* 0x1FFFFFFF     HPMS   0x094 RO
  *   NDAT1  0x098 w1c                NDAT2  0x09C w1c
- *   RXF0C  0x0A0 RW* RXF0S 0x0A4 RO RXF0A 0x0A8 WO (get index)
- *   RXBC   0x0AC RW* RXF1C 0x0B0 RW* RXF1S 0x0B4 RO RXF1A 0x0B8 WO
+ *   RXF0C  0x0A0 RW* RXF0S 0x0A4 RO RXF0A 0x0A8 WO (ack index)
+ *   RXBC   0x0AC RW* (RBSA) RXF1C 0x0B0 RW* RXF1S 0x0B4 RO RXF1A 0x0B8 WO
  *   RXESC  0x0BC RW* TXBC   0x0C0 RW* TXFQS 0x0C4 RO TXESC 0x0C8 RW*
  *   TXBRP  0x0CC RO TXBAR   0x0D0 w1s  TXBCR 0x0D4 w1s (self-clearing)
  *   TXBTO  0x0D8 w1c TXBCF  0x0DC w1c  TXBTIE 0x0E0 RW TXBCIE 0x0E4 RW
  *   TXEFC  0x0F0 RW* TXEFS 0x0F4 RO    TXEFA  0x0F8 WO
- *   TT*    0x100..0x144, TTTS 0x300 (instance 1 only; plain R/W storage)
+ *   TT*    0x100..0x144, TTTS 0x300 (instance 1 only; masked R/W config,
+ *          read-only status, TTTS reset 0)
  *   * = write-protected: only writable while CCCR.CCE && CCCR.INIT
- *     (GFC and TOCC.ETOC are the documented non-protected exceptions).
+ *     (RM 71.5; TOCV/TSCV writes and TXBAR/TXBCR follow their own rules).
  */
 
 #ifndef HW_MISC_STM32N6_FDCAN_H
@@ -149,6 +153,7 @@ struct Stm32n6FdcanState {
     bool tx_ef_full, tx_ef_lost;
     uint8_t rx_put[2], rx_get[2], rx_fill[2];
     bool rx_full[2], rx_lost[2];
+    uint8_t rx_dms;                /* RXF1S.DMS debug message status */
     uint16_t tsc;                  /* timestamp counter */
 
     QEMUTimer *ts_timer;
@@ -208,10 +213,11 @@ void stm32n6_fdcan_share_message_ram(Stm32n6FdcanState *master,
  *
  * Register map:
  *   CREL  0x00 RO 0x11141218
- *   CCFG  0x04 RW 0x00000004 (SWR bit 31: writing 1 returns the CALS
- *                             state to Not_Calibrated; self-clearing)
- *   CSTAT 0x08 RO 0x0203FFFF (CALS = Precision_Calibrated, TQC = 0x7FF,
- *                             OCPC = 0xFFFF; no calibration FSM, no bus:
+ *   CCFG  0x04 RW 0x00000004 (TQBT/BCC/CFL/OCPM/CDIV masked; SWR bit 31:
+ *                             writing 1 returns CALS to Not_Calibrated;
+ *                             self-clearing)
+ *   CSTAT 0x08 RO 0x0203FFFF (CALS = Not_Calibrated (00), TQC = 0x80,
+ *                             OCPC = 0x3FFFF; no calibration FSM, no bus:
  *                             the captured values never update)
  *   CWD   0x0C RW 0 (WDV reads WDC: no watchdog counter is running)
  *   IR    0x10 w1c (CSC/CWE are never raised: no calibration clock

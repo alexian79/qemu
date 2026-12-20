@@ -20,9 +20,9 @@
  *
  * Modelled ready behaviour (so HAL's "wait for VRR" poll loop always
  * terminates): a CSR write with ENVR = 1 and HIZ = 0 (internal voltage
- * reference mode) sets VRR immediately and it stays set until reset.
- * Buffer-off (ENVR = 0) and hold mode (ENVR = 1, HIZ = 1, where the RM
- * disables VRR detection and keeps the last state) never change VRR.
+ * reference mode) sets VRR immediately. Buffer-off (ENVR = 0, HIZ = 0)
+ * clears VRR; hold mode (HIZ = 1, where the RM disables VRR detection
+ * and keeps the last state) keeps VRR.
  *
  * Scope: purely a register shell. No analog behaviour: the TRIM reload
  * from OTP on reset or VRS change is not modelled (TRIM is plain RW,

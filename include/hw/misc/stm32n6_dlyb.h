@@ -18,11 +18,12 @@
  * Model scope (see hw/misc/stm32n6_dlyb.c): the CFG shell is plain R/W over
  * its writable fields, the RM's reserved fields keep their reset value, and
  * STATUS is composed from the enable bits. Ready semantics never spin:
- *   - DLL_LOCK: asserted as soon as the delay block is enabled for its mode
- *     (DLL_EN in lock mode, DLL_BYP_EN in pure-delay/bypass mode) and cleared
- *     when both are cleared. In bypass mode the hardware runs no lock
- *     sequence; the model still reports ready so the documented ST sequence
- *     "enable, poll DLL_LOCK, program the taps" completes.
+ *   - DLL_LOCK: indicates the DLL is locked to the input frequency. In lock
+ *     mode (DLL_BYP_EN = 0) it is asserted once DLL_EN = 1 (the model reports
+ *     the lock as ready without simulating the lock delay); in bypass /
+ *     pure-delay mode (DLL_BYP_EN = 1) the hardware runs no lock sequence, so
+ *     DLL_LOCK stays 0. A reserved DLL_BYP_CMD = 0 in bypass mode also leaves
+ *     DLL_LOCK = 0.
  *   - RX_TAP_SEL_ACK: always asserted. A tap selection takes effect
  *     immediately (the delay line is not simulated), matching the reset value.
  * Units: RX_TAP_SEL is a tap count, 1/32 of the dll_clk period in lock mode
@@ -30,9 +31,11 @@
  * bypass mode the delay per tap is set by DLL_BYP_CMD (1..23 pass gates,
  * 24 delay cells each) and is not a fraction of the clock period.
  *
- * No GPIOs: the DLYB has no interrupt (RM ch. 31 defines none) and its reset
- * is the RCC_MISCRSTR.SDMMCxDLLRST bit, which the machine applies through the
- * device reset. The TX delay line is not connected to anything on this part
+ * No GPIOs: the DLYB has no interrupt (RM ch. 31 defines none). The RM names
+ * RCC_MISCRSTR.SDMMCxDLLRST as the reset source, but the machine's RCC model
+ * only stores those reset bits and does not wire them to the DLYB device, so
+ * the device reset (CFG -> 0x00400000) is the reset this model applies. The
+ * TX delay line is not connected to anything on this part
  * ("tx_ip_clk / tx_op_clk: not used", RM table 235) and is not modelled; the
  * dll_clk / rx_ip_clk input clocks and the delayed rx_op_clk (FB_CLK into the
  * SDMMC) are clock signals, not pads: CLKCR.SELCLKRX = 10 in TYPE_STM32N6_SDMMC

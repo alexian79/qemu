@@ -192,12 +192,15 @@ static uint32_t stm32n6_lptim_cur_cnt(Stm32n6LptimState *s, int64_t now)
  * Fold elapsed ticks into (frozen_cnt, counting): after a freeze the
  * counter reads frozen_cnt and time no longer advances it.
  */
-static void stm32n6_lptim_freeze(Stm32n6LptimState *s, int64_t now)
+static bool stm32n6_lptim_freeze(Stm32n6LptimState *s, int64_t now)
 {
+    bool was_counting = s->counting;
+
     if (s->counting) {
         s->frozen_cnt = stm32n6_lptim_cur_cnt(s, now);
         s->counting = false;
     }
+    return was_counting;
 }
 
 /* Keep a frozen counter value inside the current ARR window. */
@@ -457,18 +460,21 @@ static void stm32n6_lptim_write(void *opaque, hwaddr addr, uint64_t value64,
         return;
     case STM32N6_LPTIM_CFGR:
         stm32n6_lptim_log_unimp(s, value);
-        stm32n6_lptim_freeze(s, now);
-        s->cfgr = value;
-        stm32n6_lptim_clamp_frozen(s);
-        if (s->counting) {
-            stm32n6_lptim_resume(s, now);
+        {
+            bool was_counting = stm32n6_lptim_freeze(s, now);
+
+            s->cfgr = value;
+            stm32n6_lptim_clamp_frozen(s);
+            if (was_counting) {
+                stm32n6_lptim_resume(s, now);
+            }
         }
         stm32n6_lptim_schedule(s);
         return;
     case STM32N6_LPTIM_CR: {
         bool was_enabled = stm32n6_lptim_is_enabled(s);
+        bool was_counting = stm32n6_lptim_freeze(s, now);
 
-        stm32n6_lptim_freeze(s, now);
         if (!was_enabled && FIELD_EX32(value, LPTIM_CR, ENABLE)) {
             /* Synchronous model: the update event is immediate. */
             s->isr |= R_LPTIM_ISR_UE_MASK;
@@ -487,7 +493,7 @@ static void stm32n6_lptim_write(void *opaque, hwaddr addr, uint64_t value64,
             } else if (FIELD_EX32(value, LPTIM_CR, CNTSTRT)) {
                 s->continuous = true;
                 stm32n6_lptim_resume(s, now);
-            } else if (s->counting) {
+            } else if (was_counting) {
                 stm32n6_lptim_resume(s, now);
             }
         }
@@ -503,11 +509,14 @@ static void stm32n6_lptim_write(void *opaque, hwaddr addr, uint64_t value64,
         stm32n6_lptim_schedule(s);
         return;
     case STM32N6_LPTIM_ARR:
-        stm32n6_lptim_freeze(s, now);
-        s->arr = FIELD_DP32(0, LPTIM_ARR, ARR, value);
-        stm32n6_lptim_clamp_frozen(s);
-        if (s->counting) {
-            stm32n6_lptim_resume(s, now);
+        {
+            bool was_counting = stm32n6_lptim_freeze(s, now);
+
+            s->arr = FIELD_DP32(0, LPTIM_ARR, ARR, value);
+            stm32n6_lptim_clamp_frozen(s);
+            if (was_counting) {
+                stm32n6_lptim_resume(s, now);
+            }
         }
         s->isr |= R_LPTIM_ISR_ARROK_MASK;
         stm32n6_lptim_update_irq(s);
@@ -640,9 +649,17 @@ static void stm32n6_lptim_reset_hold(Object *obj, ResetType type)
 static int stm32n6_lptim_pre_save(void *opaque)
 {
     Stm32n6LptimState *s = opaque;
+    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+    bool was_counting;
 
     timer_del(s->timer);
-    stm32n6_lptim_freeze(s, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL));
+    was_counting = stm32n6_lptim_freeze(s, now);
+    if (was_counting) {
+        /* Preserve the running state; post_load re-arms from this frame. */
+        s->base_cnt = s->frozen_cnt;
+        s->base_ns = now;
+        s->counting = true;
+    }
     return 0;
 }
 
@@ -690,6 +707,16 @@ static const Property stm32n6_lptim_properties[] = {
     DEFINE_PROP_UINT32("clk-hz", Stm32n6LptimState, clk_hz, 32768),
 };
 
+static void stm32n6_lptim_finalize(Object *obj)
+{
+    Stm32n6LptimState *s = STM32N6_LPTIM(obj);
+
+    if (s->timer) {
+        timer_del(s->timer);
+        timer_free(s->timer);
+    }
+}
+
 static void stm32n6_lptim_init(Object *obj)
 {
     Stm32n6LptimState *s = STM32N6_LPTIM(obj);
@@ -716,9 +743,11 @@ static void stm32n6_lptim_class_init(ObjectClass *klass, const void *data)
 static const TypeInfo stm32n6_lptim_info = {
     .name = TYPE_STM32N6_LPTIM,
     .parent = TYPE_SYS_BUS_DEVICE,
-    .instance_size = sizeof(Stm32n6LptimState),
-    .instance_init = stm32n6_lptim_init,
-    .class_init = stm32n6_lptim_class_init,
+        .instance_size = sizeof(Stm32n6LptimState),
+        .instance_init = stm32n6_lptim_init,
+        .instance_finalize = stm32n6_lptim_finalize,
+        .class_init = stm32n6_lptim_class_init,
+
 };
 
 static void stm32n6_lptim_register_types(void)

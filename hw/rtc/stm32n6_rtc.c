@@ -31,7 +31,8 @@
  *    auto-clear one ck_apre later, ALRAE/ALRBE write gating.
  *  - Wake-up timer: WUTR with WUTOCLR, WUCKSEL clock select (ck_wut =
  *    RTCCLK/16,8,4,2 or the 1 Hz/BCDU calendar clock), 17-bit mode when
- *    WUCKSEL[2:1] = 11 (+0x10000), WUTF set at zero and auto-reloaded.
+ *    WUCKSEL[2:1] = 11 (+0x10000), WUTF set every (WUT + 1) ck_wut
+ *    cycles and auto-reloaded.
  *  - SHIFTR synchronization: SUBFS delays SSR, ADD1S advances one second,
  *    SHPF set and auto-cleared, RSF cleared by the shift.
  *  - Calendar initialization mode (INIT/INITF/RSF/INITS), WPR 0xCA/0x53
@@ -201,6 +202,15 @@
 #define WPR_KEY1          0xca
 #define WPR_KEY2          0x53
 
+/*
+ * wpr_state packs two independent 4-bit unlock state machines:
+ * bits 3:0 protect the initialization group (INITSEC/INITPRIV), bits
+ * 7:4 protect the calibration group (CALSEC/CALPRIV). Each state:
+ * 0 = expect 0xCA, 1 = expect 0x53, 2 = unlocked.
+ */
+#define WPR_INIT_STATE(s) ((s)->wpr_state & 0x0fu)
+#define WPR_CAL_STATE(s)  (((s)->wpr_state >> 4) & 0x0fu)
+
 /* Bounded alarm-match lookahead: two days plus calendar margin */
 #define ALARM_SCAN_SECONDS (2 * 86400 + 90)
 
@@ -259,7 +269,8 @@ static int64_t stm32n6_rtc_apre_ns(Stm32n6RtcState *s)
     uint64_t den;
     int64_t tick;
 
-    if (s->calr & CALR_CALP) {
+    /* CALP is ignored while PREDIV_A < 3 (RM0486 61.3.16) */
+    if ((s->calr & CALR_CALP) && PRER_PREDIV_A(s) >= 3) {
         off += 512;
     }
     off -= s->calr & CALR_CALM_MASK;
@@ -458,7 +469,8 @@ static bool stm32n6_rtc_alarm_fields_match(Stm32n6RtcState *s, unsigned idx,
         uint32_t dv = (ALRM_DT(a) << 4) | ALRM_DU(a);
 
         if (a & ALRM_WDSEL) {
-            if (stm32n6_rtc_unbcd(dv) != c->wdu) {
+            /* WDSEL = 1: DU is the week day, DT[1:0] is don't care */
+            if (stm32n6_rtc_unbcd(ALRM_DU(a)) != c->wdu) {
                 return false;
             }
         } else if (stm32n6_rtc_unbcd(dv) != c->date) {
@@ -487,26 +499,40 @@ static int64_t stm32n6_rtc_dl_alarm_bcd(Stm32n6RtcState *s, unsigned idx,
     unsigned maskss = ALRMSSR_MASKSS(s->alrssr[idx]);
     unsigned mask, tgt;
     unsigned k;
+    bool frozen;
 
-    mask = (maskss >= 16) ? 0xffffu : ((1u << maskss) - 1);
-    tgt = ALRMSSR_SS(s->alrssr[idx]) & mask;
+    /* In BCD mode only SS[14:0] are compared; overflow bit 15 and
+     * above are never compared (RM0486 61.6.17) */
+    mask = (maskss >= 16) ? 0x7fffu : ((1u << maskss) - 1);
+    tgt = ALRMSSR_SS(s->alrbinary[idx]) & mask;
+    frozen = stm32n6_rtc_cal_at_max(&tmp);
 
     for (k = 0; k < ALARM_SCAN_SECONDS; k++) {
         int64_t win = win0 + (int64_t)k * period_ns;
         uint64_t upper;
+        bool advanced = false;
 
         if (k > 0) {
-            if (stm32n6_rtc_cal_at_max(&tmp)) {
-                break;   /* calendar frozen: no future field match */
+            if (!frozen) {
+                stm32n6_rtc_cal_add1(s, &tmp);
+                advanced = true;
+                if (stm32n6_rtc_cal_at_max(&tmp)) {
+                    frozen = true;
+                }
             }
-            stm32n6_rtc_cal_add1(s, &tmp);
         }
         if (!stm32n6_rtc_alarm_fields_match(s, idx, &tmp)) {
+            if (frozen) {
+                break;   /* calendar frozen at max: fields never change */
+            }
             continue;
         }
         if (maskss == 0) {
             if (k == 0) {
                 continue;   /* the second increment already happened */
+            }
+            if (!advanced) {
+                break;      /* calendar frozen: seconds unit stops incrementing */
             }
             return win;
         }
@@ -572,7 +598,7 @@ static int64_t stm32n6_rtc_dl_alarm(Stm32n6RtcState *s, unsigned idx,
 {
     uint32_t en = idx ? CR_ALRBE : CR_ALRAE;
 
-    if (!s->counting || s->cal_frozen || !(s->cr & en)) {
+    if (!s->counting || !(s->cr & en)) {
         return -1;
     }
     if (stm32n6_rtc_bin_mode(s) == 0) {
@@ -606,10 +632,39 @@ static uint32_t stm32n6_rtc_wut_reload(Stm32n6RtcState *s)
     return wut;
 }
 
-static bool stm32n6_rtc_alra_ssclr_active(Stm32n6RtcState *s)
+static bool stm32n6_rtc_alr_ssclr_active(Stm32n6RtcState *s, unsigned idx)
 {
     return stm32n6_rtc_bin_mode(s) == 1 &&
-           (s->alrssr[0] & ALRMSSR_SSCLR) && (s->cr & CR_ALRAE);
+           (s->alrssr[idx] & ALRMSSR_SSCLR) &&
+           (s->cr & (idx ? CR_ALRBE : CR_ALRAE));
+}
+
+/*
+ * Highest active SSCLR target not yet passed by the binary counter:
+ * the counter reloads to 0xFFFFFFFF one ck_apre after reaching it.
+ */
+static bool stm32n6_rtc_ssclr_target(Stm32n6RtcState *s, uint32_t ss,
+                                     uint32_t *target)
+{
+    bool found = false;
+    uint32_t best = 0;
+    unsigned idx;
+
+    for (idx = 0; idx < 2; idx++) {
+        uint32_t tgt = s->alrbinary[idx];
+
+        if (!stm32n6_rtc_alr_ssclr_active(s, idx) || tgt > ss) {
+            continue;
+        }
+        if (!found || tgt > best) {
+            best = tgt;
+            found = true;
+        }
+    }
+    if (found) {
+        *target = best;
+    }
+    return found;
 }
 
 static uint32_t stm32n6_rtc_ie_mask(Stm32n6RtcState *s)
@@ -668,10 +723,11 @@ static void stm32n6_rtc_recompute(Stm32n6RtcState *s, int64_t now)
             s->dl_reload = s->ev_ns + ((int64_t)s->ss_at_ev + 1) * tick;
             s->dl_cal = -1;
         } else {
-            if (stm32n6_rtc_alra_ssclr_active(s) &&
-                s->alrbinary[0] <= s->ss_at_ev) {
+            uint32_t ssc_target;
+
+            if (stm32n6_rtc_ssclr_target(s, s->ss_at_ev, &ssc_target)) {
                 s->dl_reload = s->ev_ns +
-                    ((int64_t)(s->ss_at_ev - s->alrbinary[0]) + 1) * tick;
+                    ((int64_t)(s->ss_at_ev - ssc_target) + 1) * tick;
             } else {
                 s->dl_reload = s->ev_ns + ((int64_t)s->ss_at_ev + 1) * tick;
             }
@@ -695,11 +751,11 @@ static void stm32n6_rtc_recompute(Stm32n6RtcState *s, int64_t now)
     if (s->counting && (s->cr & CR_WUTE)) {
         int64_t wt = stm32n6_rtc_wut_tick_ns(s);
         uint32_t oclr = WUTR_WUTOCLR(s->wutr);
-        uint32_t cnt = s->wu_cnt ? s->wu_cnt : 1;
+        int64_t cnt = (int64_t)s->wu_cnt + 1; /* WUT + 1 ck_wut cycles */
 
-        s->dl_wu_set = s->wu_ns + (int64_t)cnt * wt;
-        s->dl_wu_clr = (oclr > 0 && oclr < s->wu_cnt) ?
-            s->wu_ns + ((int64_t)s->wu_cnt - oclr) * wt : -1;
+        s->dl_wu_set = s->wu_ns + cnt * wt;
+        s->dl_wu_clr = (oclr > 0 && oclr <= s->wu_cnt) ?
+            s->wu_ns + (cnt - (int64_t)oclr) * wt : -1;
     } else {
         s->dl_wu_set = -1;
         s->dl_wu_clr = -1;
@@ -742,7 +798,12 @@ static void stm32n6_rtc_roll(Stm32n6RtcState *s, int64_t t)
         k = (int64_t)s->ss_at_ev + 1;
     }
     s->ss_at_ev -= (uint32_t)k;
-    s->ev_ns = t;
+    /*
+     * Keep the tick grid phase: ev_ns moves to the last ck_apre boundary
+     * at or before t, so ss_at(t) still reads the updated value and the
+     * next reload/alarm deadline stays aligned with the original phase.
+     */
+    s->ev_ns += k * tick;
 }
 
 /*
@@ -791,7 +852,8 @@ static void stm32n6_rtc_process(Stm32n6RtcState *s, int64_t now)
                 stm32n6_rtc_cal_add1(s, &s->cal);
                 s->ss_at_ev = PRER_PREDIV_S(s);
             } else {
-                bool ssclr = stm32n6_rtc_alra_ssclr_active(s);
+                bool ssclr = stm32n6_rtc_alr_ssclr_active(s, 0) ||
+                             stm32n6_rtc_alr_ssclr_active(s, 1);
 
                 s->ss_at_ev = 0xffffffffu;
                 if (!ssclr) {
@@ -842,7 +904,7 @@ static void stm32n6_rtc_process(Stm32n6RtcState *s, int64_t now)
             progress = true;
         }
 
-        stm32n6_rtc_recompute(s, now);
+        stm32n6_rtc_recompute(s, m);
         if (flags_changed) {
             stm32n6_rtc_update_irq(s);
             flags_changed = false;
@@ -875,6 +937,19 @@ static void stm32n6_rtc_rearm(Stm32n6RtcState *s)
 }
 
 /* ---- protection helpers --------------------------------------------- */
+
+static uint8_t stm32n6_rtc_wpr_next(uint8_t state, uint32_t v)
+{
+    v &= 0xffu;
+    if ((state == 0 || state == 2) && v == WPR_KEY1) {
+        return 1;
+    }
+    if (state == 1 && v == WPR_KEY2) {
+        return 2;
+    }
+    /* an incorrect key reactivates the write protection */
+    return 0;
+}
 
 static uint32_t stm32n6_rtc_grp_bit(enum RtcProtGroup grp)
 {
@@ -919,6 +994,39 @@ static bool stm32n6_rtc_access_ok(Stm32n6RtcState *s, MemTxAttrs attrs,
         }
     }
     return true;
+}
+
+/*
+ * Per-bit write mask for RTC_SECCFGR / RTC_PRIVCFGR when the opposite
+ * protection configuration denies the access: the global bit protects
+ * every field, dedicated bits protect their counterpart field only.
+ */
+static uint32_t stm32n6_rtc_cfgr_allow(uint32_t prot)
+{
+    uint32_t allow = CFGR_WMASK;
+
+    if (prot & CFGR_SEC_GLOBAL) {
+        return 0;
+    }
+    if (prot & CFGR_INIT) {
+        allow &= ~CFGR_INIT;
+    }
+    if (prot & CFGR_CAL) {
+        allow &= ~CFGR_CAL;
+    }
+    if (prot & CFGR_TS) {
+        allow &= ~CFGR_TS;
+    }
+    if (prot & CFGR_WUT) {
+        allow &= ~CFGR_WUT;
+    }
+    if (prot & CFGR_ALRB) {
+        allow &= ~CFGR_ALRB;
+    }
+    if (prot & CFGR_ALRA) {
+        allow &= ~CFGR_ALRA;
+    }
+    return allow;
 }
 
 /* per-bit SR read protection against the requesting security space */
@@ -1133,7 +1241,7 @@ static void stm32n6_rtc_write_raw(void *opaque, hwaddr offset,
 
     switch (offset) {
     case STM32N6_RTC_TR:
-        if (s->wpr_state != 2 ||
+        if (WPR_INIT_STATE(s) != 2 ||
             !stm32n6_rtc_access_ok(s, attrs, true, GRP_INIT, false, false) ||
             !(s->icsr & ICSR_INITF)) {
             qemu_log_mask(LOG_GUEST_ERROR, "%s: RTC_TR write outside "
@@ -1144,7 +1252,7 @@ static void stm32n6_rtc_write_raw(void *opaque, hwaddr offset,
         stm32n6_rtc_dec_tr(s, v, &s->cal);
         break;
     case STM32N6_RTC_DR:
-        if (s->wpr_state != 2 ||
+        if (WPR_INIT_STATE(s) != 2 ||
             !stm32n6_rtc_access_ok(s, attrs, true, GRP_INIT, false, false) ||
             !(s->icsr & ICSR_INITF)) {
             qemu_log_mask(LOG_GUEST_ERROR, "%s: RTC_DR write outside "
@@ -1157,40 +1265,49 @@ static void stm32n6_rtc_write_raw(void *opaque, hwaddr offset,
     case STM32N6_RTC_SSR:
         break;   /* read-only */
     case STM32N6_RTC_WPR:
-        /* any WPR access with incorrect privilege/security is ignored */
-        if (!stm32n6_rtc_access_ok(s, attrs, true, GRP_ANY, false, false)) {
-            break;
+        /*
+         * The unlock sequence must be written in the privilege/security
+         * mode of the group it unlocks; a denied write is ignored
+         * without touching the corresponding state machine.
+         */
+        if (stm32n6_rtc_access_ok(s, attrs, true, GRP_INIT, false, false)) {
+            uint8_t st = stm32n6_rtc_wpr_next(WPR_INIT_STATE(s), v);
+
+            s->wpr_state = (s->wpr_state & 0xf0u) | st;
         }
-        v &= 0xff;
-        if ((s->wpr_state == 0 || s->wpr_state == 2) && v == WPR_KEY1) {
-            s->wpr_state = 1;
-        } else if (s->wpr_state == 1 && v == WPR_KEY2) {
-            s->wpr_state = 2;
-        } else {
-            /* an incorrect key reactivates the write protection */
-            s->wpr_state = 0;
+        if (stm32n6_rtc_access_ok(s, attrs, true, GRP_CAL, false, false)) {
+            uint8_t st = stm32n6_rtc_wpr_next(WPR_CAL_STATE(s), v);
+
+            s->wpr_state = (s->wpr_state & 0x0fu) | (st << 4);
         }
         break;
     case STM32N6_RTC_ICSR:
         {
             uint32_t cur_init = s->icsr & ICSR_INIT;
+            uint32_t old_wr = s->icsr & ICSR_WRITABLE;
             uint32_t wr = v & ICSR_WRITABLE;
+            bool can_init = WPR_INIT_STATE(s) == 2 &&
+                            stm32n6_rtc_access_ok(s, attrs, true, GRP_INIT,
+                                                  false, false);
 
-            if ((s->icsr ^ wr) & ICSR_WRITABLE) {
-                if (s->wpr_state != 2 ||
-                    !stm32n6_rtc_access_ok(s, attrs, true, GRP_INIT,
-                                           false, false)) {
+            if ((old_wr ^ wr) & ICSR_WRITABLE) {
+                if (!can_init) {
                     qemu_log_mask(LOG_GUEST_ERROR, "%s: RTC_ICSR "
                                   "protected write dropped\n", __func__);
-                    wr &= ~ICSR_WRITABLE;
+                    wr = old_wr;
                 } else if (!(s->icsr & ICSR_INITF)) {
                     /* BIN/BCDU are programmed in initialization mode */
-                    wr &= ~(ICSR_BIN_MASK | ICSR_BCDU_MASK);
+                    wr = (wr & ICSR_INIT) | (old_wr & ~ICSR_INIT);
                 }
             }
             s->icsr = (s->icsr & ~ICSR_WRITABLE) | wr;
-            /* RSF: rc_w0 (cleared by a software write of 0) */
-            if (!(v & ICSR_RSF)) {
+            /*
+             * RSF: rc_w0 (cleared by a software write of 0), only when
+             * the write passes the global SEC/PRIV gate.
+             */
+            if (!(v & ICSR_RSF) &&
+                stm32n6_rtc_access_ok(s, attrs, true, GRP_ANY,
+                                       false, false)) {
                 s->icsr &= ~ICSR_RSF;
             }
             if ((s->icsr & ICSR_INIT) != cur_init) {
@@ -1199,7 +1316,7 @@ static void stm32n6_rtc_write_raw(void *opaque, hwaddr offset,
         }
         break;
     case STM32N6_RTC_PRER:
-        if (s->wpr_state != 2 ||
+        if (WPR_INIT_STATE(s) != 2 ||
             !stm32n6_rtc_access_ok(s, attrs, true, GRP_INIT, false, false) ||
             !(s->icsr & ICSR_INITF)) {
             qemu_log_mask(LOG_GUEST_ERROR, "%s: RTC_PRER write outside "
@@ -1221,7 +1338,7 @@ static void stm32n6_rtc_write_raw(void *opaque, hwaddr offset,
         break;
     case STM32N6_RTC_CR:
         {
-            bool unlocked = s->wpr_state == 2;
+            bool unlocked = WPR_CAL_STATE(s) == 2;
             uint32_t wute_old = s->cr & CR_WUTE;
             uint32_t alr_old = s->cr & (CR_ALRAE | CR_ALRBE);
             uint32_t allow = ~0u;
@@ -1233,7 +1350,10 @@ static void stm32n6_rtc_write_raw(void *opaque, hwaddr offset,
             }
             if (!stm32n6_rtc_access_ok(s, attrs, true, GRP_INIT,
                                        false, false)) {
-                allow &= ~(CR_FMT | CR_BYPSHAD);
+                allow &= ~CR_FMT;
+            }
+            if (WPR_INIT_STATE(s) != 2) {
+                allow &= ~CR_FMT;
             }
             if (!unlocked ||
                 !stm32n6_rtc_access_ok(s, attrs, true, GRP_CAL,
@@ -1293,41 +1413,67 @@ static void stm32n6_rtc_write_raw(void *opaque, hwaddr offset,
         }
         break;
     case STM32N6_RTC_PRIVCFGR:
-        if (attrs.user) {
-            qemu_log_mask(LOG_GUEST_ERROR, "%s: RTC_PRIVCFGR unprivileged "
-                          "write dropped\n", __func__);
-            break;
+        {
+            uint32_t allow = CFGR_WMASK;
+
+            if (attrs.user) {
+                qemu_log_mask(LOG_GUEST_ERROR, "%s: RTC_PRIVCFGR "
+                              "unprivileged write dropped\n", __func__);
+                break;
+            }
+            if (!attrs.secure) {
+                allow = stm32n6_rtc_cfgr_allow(s->seccfgr);
+            }
+            s->privcfgr = v & allow;
         }
-        s->privcfgr = v & CFGR_WMASK;
         stm32n6_rtc_update_irq(s);
         break;
     case STM32N6_RTC_SECCFGR:
-        if (!attrs.secure) {
-            qemu_log_mask(LOG_GUEST_ERROR, "%s: RTC_SECCFGR nonsecure "
-                          "write dropped\n", __func__);
-            break;
+        {
+            uint32_t allow = CFGR_WMASK;
+
+            if (!attrs.secure) {
+                qemu_log_mask(LOG_GUEST_ERROR, "%s: RTC_SECCFGR "
+                              "nonsecure write dropped\n", __func__);
+                break;
+            }
+            if (attrs.user) {
+                allow = stm32n6_rtc_cfgr_allow(s->privcfgr);
+            }
+            s->seccfgr = v & allow;
         }
-        s->seccfgr = v & CFGR_WMASK;
         stm32n6_rtc_update_irq(s);
         break;
     case STM32N6_RTC_CALR:
-        if (s->wpr_state != 2 ||
-            !stm32n6_rtc_access_ok(s, attrs, true, GRP_CAL, false, false)) {
-            break;
+        {
+            int64_t old_tick;
+
+            if (WPR_CAL_STATE(s) != 2 ||
+                !stm32n6_rtc_access_ok(s, attrs, true, GRP_CAL,
+                                       false, false)) {
+                break;
+            }
+            if (s->icsr & ICSR_RECALPF) {
+                qemu_log_mask(LOG_GUEST_ERROR, "%s: RTC_CALR write while "
+                              "RECALPF = 1\n", __func__);
+                break;
+            }
+            /*
+             * Anchor the lazy counter at the write instant under the old
+             * calibration tick before switching to the new one, otherwise
+             * the old anchor would be reinterpreted with the new period.
+             */
+            old_tick = stm32n6_rtc_apre_ns(s);
+            stm32n6_rtc_roll(s, now);
+            s->calr = v & (CALR_CALP | CALR_CALW8 | CALR_CALW16 | CALR_LPCAL |
+                           CALR_CALM_MASK);
+            s->icsr |= ICSR_RECALPF;
+            /* the new settings are taken into account within 3 ck_apre */
+            s->dl_recalpf_clr = now + 3 * old_tick;
         }
-        if (s->icsr & ICSR_RECALPF) {
-            qemu_log_mask(LOG_GUEST_ERROR, "%s: RTC_CALR write while "
-                          "RECALPF = 1\n", __func__);
-            break;
-        }
-        s->calr = v & (CALR_CALP | CALR_CALW8 | CALR_CALW16 | CALR_LPCAL |
-                       CALR_CALM_MASK);
-        s->icsr |= ICSR_RECALPF;
-        /* the new settings are taken into account within 3 ck_apre */
-        s->dl_recalpf_clr = now + 3 * stm32n6_rtc_apre_ns(s);
         break;
     case STM32N6_RTC_SHIFTR:
-        if (s->wpr_state != 2 ||
+        if (WPR_CAL_STATE(s) != 2 ||
             !stm32n6_rtc_access_ok(s, attrs, true, GRP_CAL, false, false)) {
             break;
         }
@@ -1335,16 +1481,20 @@ static void stm32n6_rtc_write_raw(void *opaque, hwaddr offset,
             break;   /* a shift is already pending */
         }
         if (s->counting) {
+            uint32_t subfs = v & 0x7fffu;
+
+            /* anchor at the write instant so ADD1S works on the SSR now */
+            stm32n6_rtc_roll(s, now);
             /* adding to the down-counter delays the clock */
-            s->ss_at_ev += (v & 0x7fffu);
+            s->ss_at_ev += subfs;
             if ((v & BIT(31)) && stm32n6_rtc_bin_mode(s) == 0) {
                 uint32_t period = PRER_PREDIV_S(s) + 1;
-                bool crossed = s->ss_at_ev >= period;
 
-                s->ss_at_ev = (s->ss_at_ev >= period) ?
-                    s->ss_at_ev - period : 0;
-                if (!crossed) {
-                    /* ADD1S advances the clock by one second net */
+                if (s->ss_at_ev >= period) {
+                    /* SSR addition crossed a full second: subtract it */
+                    s->ss_at_ev -= period;
+                } else {
+                    /* ADD1S advances the calendar by one second net */
                     stm32n6_rtc_cal_add1(s, &s->cal);
                 }
             }
@@ -1639,8 +1789,8 @@ static int stm32n6_rtc_post_load(void *opaque, int version_id)
 
 static const VMStateDescription vmstate_stm32n6_rtc = {
     .name = TYPE_STM32N6_RTC,
-    .version_id = 1,
-    .minimum_version_id = 1,
+    .version_id = 2,
+    .minimum_version_id = 2,
     .pre_save = stm32n6_rtc_pre_save,
     .post_load = stm32n6_rtc_post_load,
     .fields = (const VMStateField[]) {

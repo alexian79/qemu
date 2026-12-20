@@ -59,9 +59,9 @@
 #define EXTI_BANK_COUNT       (STM32N6_EXTI_NUM_INPUTS / 32)
 #define EXTI_BANKS_END        (EXTI_BANK_COUNT * EXTI_BANK_SIZE)
 
-/* I/O port mux selection, four 4-bit fields per register. */
+/* I/O port mux selection, four 8-bit port-code fields per register. */
 #define EXTI_EXTICR           0x60
-#define EXTI_EXTICR_MASK      0x0FFFU
+#define EXTI_EXTICR_MASK      0xFFFFFFFFU
 
 #define EXTI_LOCKR            0x70
 #define EXTI_LOCKR_GLOCK      0x00000001U
@@ -181,7 +181,15 @@ static uint64_t stm32n6_exti_read(void *opaque, hwaddr offset,
                                   unsigned size)
 {
     Stm32n6ExtiState *s = STM32N6_EXTI(opaque);
-    uint32_t reg = s->regs[offset / 4];
+    uint32_t reg;
+
+    if (offset >= STM32N6_EXTI_MMIO_SIZE) {
+        qemu_log_mask(LOG_GUEST_ERROR,
+                      "%s: offset 0x%" HWADDR_PRIx " outside modeled window\n",
+                      __func__, offset);
+        return 0;
+    }
+    reg = s->regs[offset / 4];
 
     if (offset < EXTI_BANKS_END) {
         unsigned bank = offset / EXTI_BANK_SIZE;
@@ -215,6 +223,13 @@ static void stm32n6_exti_write(void *opaque, hwaddr offset, uint64_t value,
 {
     Stm32n6ExtiState *s = STM32N6_EXTI(opaque);
     uint32_t val = (uint32_t)value;
+
+    if (offset >= STM32N6_EXTI_MMIO_SIZE) {
+        qemu_log_mask(LOG_GUEST_ERROR,
+                      "%s: offset 0x%" HWADDR_PRIx " outside modeled window\n",
+                      __func__, offset);
+        return;
+    }
 
     if (offset < EXTI_BANKS_END) {
         unsigned bank = offset / EXTI_BANK_SIZE;
@@ -315,8 +330,8 @@ static void stm32n6_exti_init(Object *obj)
 
 static const VMStateDescription vmstate_stm32n6_exti = {
     .name = TYPE_STM32N6_EXTI,
-    .version_id = 1,
-    .minimum_version_id = 1,
+    .version_id = 2,
+    .minimum_version_id = 2,
     .fields = (const VMStateField[]) {
         VMSTATE_UINT32_ARRAY(regs, Stm32n6ExtiState,
                              STM32N6_EXTI_MMIO_SIZE / 4),

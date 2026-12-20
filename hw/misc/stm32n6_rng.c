@@ -101,12 +101,16 @@ static void stm32n6_rng_write_cr(Stm32n6RngState *s, uint32_t v)
 {
     bool cond = v & STM32N6_RNG_CR_CONDRST;
     bool was_enabled = s->cr & STM32N6_RNG_CR_RNGEN;
+    uint32_t cfg_mask = STM32N6_RNG_CR_CONFIG_MSK;
 
+    /* CLKDIV and CED are writable only while RNGEN=0. */
+    if (s->cr & STM32N6_RNG_CR_RNGEN) {
+        cfg_mask &= ~(STM32N6_RNG_CR_CLKDIV_MASK | STM32N6_RNG_CR_CED);
+    }
     /* Configuration bits [29:4]: only latched by a write that sets
      * CONDRST=1 while CONFIGLOCK was still 0 (pre-write lock value). */
     if (cond && !(s->cr & STM32N6_RNG_CR_CONFIGLOCK)) {
-        s->cr = (s->cr & ~STM32N6_RNG_CR_CONFIG_MSK) |
-                (v & STM32N6_RNG_CR_CONFIG_MSK);
+        s->cr = (s->cr & ~cfg_mask) | (v & cfg_mask);
     }
     s->cr &= ~STM32N6_RNG_CR_CONDRST;
     if (cond) {
@@ -144,8 +148,7 @@ static void stm32n6_rng_write(void *opaque, hwaddr offset, uint64_t value,
     case STM32N6_RNG_SR:
         /* SEIS / CEIS are rc_w0: writing 0 clears, writing 1 has no
          * effect; DRDY, SECS and CECS are read-only status bits */
-        s->sr = (s->sr & ~STM32N6_RNG_SR_RC_W0) |
-                (v & STM32N6_RNG_SR_RC_W0);
+        s->sr &= ~(STM32N6_RNG_SR_RC_W0 & ~v);
         stm32n6_rng_update_irq(s);
         return;
     case STM32N6_RNG_DR:
@@ -194,10 +197,29 @@ static void stm32n6_rng_init(Object *obj)
     sysbus_init_mmio(SYS_BUS_DEVICE(obj), &s->mmio);
 }
 
+static void stm32n6_rng_finalize(Object *obj)
+{
+    Stm32n6RngState *s = STM32N6_RNG(obj);
+
+    if (s->fill_timer) {
+        timer_del(s->fill_timer);
+        timer_free(s->fill_timer);
+    }
+}
+
+static int stm32n6_rng_post_load(void *opaque, int version_id)
+{
+    Stm32n6RngState *s = STM32N6_RNG(opaque);
+
+    stm32n6_rng_update_irq(s);
+    return 0;
+}
+
 static const VMStateDescription vmstate_stm32n6_rng = {
     .name = TYPE_STM32N6_RNG,
     .version_id = 1,
     .minimum_version_id = 1,
+    .post_load = stm32n6_rng_post_load,
     .fields = (const VMStateField[]) {
         VMSTATE_UINT32(cr, Stm32n6RngState),
         VMSTATE_UINT32(sr, Stm32n6RngState),
@@ -242,6 +264,7 @@ static const TypeInfo stm32n6_rng_types[] = {
         .parent = TYPE_SYS_BUS_DEVICE,
         .instance_size = sizeof(Stm32n6RngState),
         .instance_init = stm32n6_rng_init,
+        .instance_finalize = stm32n6_rng_finalize,
         .class_init = stm32n6_rng_class_init,
     },
 };

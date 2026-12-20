@@ -45,7 +45,8 @@ static uint32_t stm32n6_crc_rev_bits(uint32_t v, unsigned n)
 
 static uint32_t stm32n6_crc_rev_bytes(uint32_t v)
 {
-    return ((v & 0xFF00FF00U) >> 8) | ((v & 0x00FF00FFU) << 8);
+    return ((v & 0xFFU) << 24) | ((v & 0xFF00U) << 8) |
+           ((v >> 8) & 0xFF00U) | ((v >> 24) & 0xFFU);
 }
 
 static uint32_t stm32n6_crc_rev_halfwords(uint32_t v)
@@ -96,8 +97,8 @@ static uint32_t stm32n6_crc_rev_in(Stm32n6CrcState *s, uint32_t v,
         if (size == 2) {
             return stm32n6_crc_rev_bits(v, 16);
         }
-        return (stm32n6_crc_rev_bits(v & 0xFFFF, 16) << 16) |
-               stm32n6_crc_rev_bits(v >> 16, 16);
+        return (stm32n6_crc_rev_bits(v >> 16, 16) << 16) |
+               stm32n6_crc_rev_bits(v & 0xFFFF, 16);
     default:
         /* reverse bits of the unit (full word for word writes) */
         return stm32n6_crc_rev_bits(v, size * 8);
@@ -138,9 +139,9 @@ static void stm32n6_crc_feed(Stm32n6CrcState *s, uint32_t data,
 
     for (i = 0; i < nbits; i++) {
         uint32_t bit = (data >> (nbits - 1 - i)) & 1;
-        uint32_t out = (s->dr >> (width - 1)) & 1;
+        uint32_t out = ((s->dr >> (width - 1)) ^ bit) & 1;
 
-        s->dr = ((s->dr << 1) | bit) & mask;
+        s->dr = (s->dr << 1) & mask;
         if (out) {
             s->dr ^= pol;
         }

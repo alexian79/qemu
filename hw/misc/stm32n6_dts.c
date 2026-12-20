@@ -86,6 +86,9 @@
 #define DTS_TMR_BUSY         (1U << 0)
 #define DTS_TMR_DONE         (1U << 1)
 
+/* PVTREG_LOCKR software unlock key (RM0486 PVT register lock) */
+#define DTS_PVTREG_UNLOCK_KEY 0x1ACCE551U
+
 static uint32_t *dts_reg(Stm32n6DtsState *s, hwaddr offset)
 {
     return &s->regs[offset / 4];
@@ -182,7 +185,8 @@ static void dts_run_sample(Stm32n6DtsState *s, unsigned ts)
 
     if (!(smpl_cr & DTS_SMPL_DISCARD)) {
         *dts_reg(s, base + DTS_TSSDIFRDATAR) = val;
-        s->slave_regs[ts][STM32N6_DTS_SDATS_DR] = val;
+        s->slave_regs[ts][STM32N6_DTS_SDATS_DR] =
+            val | STM32N6_DTS_SDATS_DR_DONE;
         *dts_reg(s, base + DTS_TSSDIFDONER) |= 1;
         *dts_reg(s, base + DTS_TS_ISR) |= DTS_TS_IRQ_DONE;
 
@@ -217,7 +221,10 @@ static void dts_sdif_program(Stm32n6DtsState *s, uint32_t v)
     if (s->sdif_lock && !wrn) {
         return;
     }
-    if (addr >= STM32N6_DTS_SDATS_NREGS) {
+    if (addr != STM32N6_DTS_SDATS_CR &&
+        addr != STM32N6_DTS_SDATS_CFGR &&
+        addr != STM32N6_DTS_SDATS_DR &&
+        addr != STM32N6_DTS_SDATS_TIMERR) {
         return;
     }
     for (ts = 0; ts < STM32N6_DTS_NTSENS; ts++) {
@@ -227,9 +234,9 @@ static void dts_sdif_program(Stm32n6DtsState *s, uint32_t v)
             continue;
         }
         if (wrn) {
-            s->slave_regs[ts][addr] = data;
-            *dts_reg(s, base + DTS_TSSDIFRDATAR) = data;
             if (addr == STM32N6_DTS_SDATS_CR) {
+                s->slave_regs[ts][addr] = data &
+                    STM32N6_DTS_SDATS_CR_WMASK;
                 if (data & STM32N6_DTS_TS_AUTO) {
                     s->sdif_lock = true;
                 }
@@ -237,10 +244,17 @@ static void dts_sdif_program(Stm32n6DtsState *s, uint32_t v)
                             STM32N6_DTS_TS_RUN_CONT)) {
                     dts_run_sample(s, ts);
                 }
+            } else {
+                s->slave_regs[ts][addr] = data;
             }
+            *dts_reg(s, base + DTS_TSSDIFRDATAR) = data;
         } else {
             *dts_reg(s, base + DTS_TSSDIFRDATAR) =
                 s->slave_regs[ts][addr];
+            if (addr == STM32N6_DTS_SDATS_DR) {
+                s->slave_regs[ts][addr] &=
+                    ~STM32N6_DTS_SDATS_DR_DONE;
+            }
         }
     }
     dts_update_irq(s);
@@ -343,6 +357,9 @@ static void stm32n6_dts_write_ts(Stm32n6DtsState *s, hwaddr off,
 
     switch (off) {
     case DTS_TS_IER:
+        *dts_reg(s, base + off) = v & DTS_TS_IRQ_ALL;
+        dts_update_irq(s);
+        return;
     case DTS_TSALARMA_CFGR:
     case DTS_TSALARMB_CFGR:
         *dts_reg(s, base + off) = v;
@@ -350,7 +367,7 @@ static void stm32n6_dts_write_ts(Stm32n6DtsState *s, hwaddr off,
         return;
     case DTS_TSIRQTESTR:
         /* rw: the value is kept and a set bit raises the event flag */
-        *dts_reg(s, base + off) = v;
+        *dts_reg(s, base + off) = v & DTS_TS_IRQ_ALL;
         *dts_reg(s, base + DTS_TS_ISR) |= (v & DTS_TS_IRQ_ALL);
         dts_update_irq(s);
         return;
@@ -400,12 +417,14 @@ static void stm32n6_dts_write(void *opaque, hwaddr offset, uint64_t value,
     switch (offset) {
     case DTS_PVTREG_LOCKR:
         *dts_reg(s, offset) = v;
-        if (v) {
+        if (v == DTS_PVTREG_UNLOCK_KEY) {
+            s->lock = false;
+        } else if (v != 0) {
             s->lock = true;
         }
         return;
     case DTS_PVTTMR_CR:
-        *dts_reg(s, offset) = v;
+        *dts_reg(s, offset) = v & (DTS_TMR_DELAY_MSK | DTS_TMR_RUN);
         if (v & DTS_TMR_RUN) {
             s->tmr_done = false;
             timer_mod(s->tmr,
@@ -418,7 +437,7 @@ static void stm32n6_dts_write(void *opaque, hwaddr offset, uint64_t value,
         return;
     case DTS_TSCSDIF_CR:
         /* SDIF_PROG strobes the transfer and self-clears */
-        *dts_reg(s, offset) = v & ~DTS_SDIF_PROG;
+        *dts_reg(s, offset) = v & 0x0FFFFFFFU;
         if (v & DTS_SDIF_PROG) {
             dts_sdif_program(s, v);
         }
@@ -434,14 +453,32 @@ static void stm32n6_dts_write(void *opaque, hwaddr offset, uint64_t value,
         }
         return;
     case DTS_PVT_IER:
-    case DTS_PVTIRQTRMASKR:
-    case DTS_TS_MR:
-    case DTS_TSCCLKSYNTHR:
-    case DTS_TSCSDIFDISABLER:
-    case DTS_TSCSDIF_CFGR:
-    case DTS_TSCSMPL_CR:
-        *dts_reg(s, offset) = v;
+        *dts_reg(s, offset) = v & (DTS_TMR_IRQ_ENABLE |
+                                   DTS_TS_IRQ_ENABLE);
         dts_update_irq(s);
+        return;
+    case DTS_PVTIRQTRMASKR:
+        *dts_reg(s, offset) = v & 1U;
+        dts_update_irq(s);
+        return;
+    case DTS_TS_MR:
+        *dts_reg(s, offset) = v & 3U;
+        dts_update_irq(s);
+        return;
+    case DTS_TSCCLKSYNTHR:
+        *dts_reg(s, offset) = v & 0x010FFFFFU;
+        return;
+    case DTS_TSCSDIFDISABLER:
+        *dts_reg(s, offset) = v & 3U;
+        return;
+    case DTS_TSCSDIF_CFGR:
+        *dts_reg(s, offset) = v & 3U;
+        dts_update_irq(s);
+        return;
+    case DTS_TSCSMPL_CR:
+        *dts_reg(s, offset) = v & (DTS_SMPL_CTR_DISABLE |
+                                   DTS_SMPL_CTR_HOLD |
+                                   DTS_SMPL_DISCARD);
         return;
     default:
         return;
@@ -513,10 +550,19 @@ static void stm32n6_dts_init(Object *obj)
     sysbus_init_mmio(SYS_BUS_DEVICE(obj), &s->mmio);
 }
 
+static int stm32n6_dts_post_load(void *opaque, int version_id)
+{
+    Stm32n6DtsState *s = STM32N6_DTS(opaque);
+
+    dts_update_irq(s);
+    return 0;
+}
+
 static const VMStateDescription vmstate_stm32n6_dts = {
     .name = TYPE_STM32N6_DTS,
     .version_id = 1,
     .minimum_version_id = 1,
+    .post_load = stm32n6_dts_post_load,
     .fields = (const VMStateField[]) {
         VMSTATE_UINT32_ARRAY(regs, Stm32n6DtsState,
                              STM32N6_DTS_MMIO_SIZE / 4),
@@ -547,6 +593,8 @@ static void stm32n6_dts_reset_hold(Object *obj, ResetType type)
     memset(s->sample, 0, sizeof(s->sample));
     memset(s->slave_regs, 0, sizeof(s->slave_regs));
     for (n = 0; n < STM32N6_DTS_NTSENS; n++) {
+        s->slave_regs[n][STM32N6_DTS_SDATS_CR] =
+            STM32N6_DTS_SDATS_CR_RESET;
         hwaddr base = STM32N6_DTS_TS_BASE + STM32N6_DTS_TS_STRIDE * n;
 
         /* TSHLSAMPLER reset value 0x0000FFFF (SMPL_HI 0, SMPL_LO all-1) */
@@ -571,12 +619,20 @@ static void stm32n6_dts_class_init(ObjectClass *klass, const void *data)
     rc->phases.hold = stm32n6_dts_reset_hold;
 }
 
+static void stm32n6_dts_finalize(Object *obj)
+{
+    Stm32n6DtsState *s = STM32N6_DTS(obj);
+
+    timer_free(s->tmr);
+}
+
 static const TypeInfo stm32n6_dts_types[] = {
     {
         .name = TYPE_STM32N6_DTS,
         .parent = TYPE_SYS_BUS_DEVICE,
         .instance_size = sizeof(Stm32n6DtsState),
         .instance_init = stm32n6_dts_init,
+        .instance_finalize = stm32n6_dts_finalize,
         .class_init = stm32n6_dts_class_init,
     },
 };

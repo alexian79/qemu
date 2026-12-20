@@ -768,6 +768,7 @@ static void stm32n6_tim_write(void *opaque, hwaddr offset,
         stm32n6_tim_catch_up(s, now);
         s->bdtr = value;
         stm32n6_tim_recompute_irq(s);
+        stm32n6_tim_schedule(s);
         return;
     case STM32N6_TIM_CCR5:
         s->ccr[4] = value;
@@ -928,6 +929,16 @@ static void stm32n6_tim_realize(DeviceState *dev, Error **errp)
     s->channels = MIN(s->channels, (uint8_t)STM32N6_TIM_CH_COUNT);
     s->timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, stm32n6_tim_tick, s);
 }
+static void stm32n6_tim_finalize(Object *obj)
+{
+    Stm32n6TimState *s = STM32N6_TIM(obj);
+
+    if (s->timer) {
+        timer_del(s->timer);
+        timer_free(s->timer);
+    }
+}
+
 
 static void stm32n6_tim_class_init(ObjectClass *klass, const void *data)
 {
@@ -944,9 +955,10 @@ static void stm32n6_tim_class_init(ObjectClass *klass, const void *data)
 static const TypeInfo stm32n6_tim_info = {
     .name = TYPE_STM32N6_TIM,
     .parent = TYPE_SYS_BUS_DEVICE,
-    .instance_size = sizeof(Stm32n6TimState),
-    .instance_init = stm32n6_tim_init,
-    .class_init = stm32n6_tim_class_init,
+        .instance_size = sizeof(Stm32n6TimState),
+        .instance_init = stm32n6_tim_init,
+        .instance_finalize = stm32n6_tim_finalize,
+        .class_init = stm32n6_tim_class_init,
 };
 
 static void stm32n6_tim_register_types(void)

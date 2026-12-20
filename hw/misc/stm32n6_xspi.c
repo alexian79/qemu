@@ -41,9 +41,10 @@
  */
 FIELD(XSPI_CR, SOFTRESET, 27, 1);
 
-/* SR is constant: transfer complete, BUSY clear, FIFO level field 0. */
+/* SR is constant: transfer complete + FIFO threshold flag, BUSY/FLEVEL 0. */
 FIELD(XSPI_SR, TCF, 1, 1);
-#define XSPI_SR_VALUE R_XSPI_SR_TCF_MASK
+FIELD(XSPI_SR, FTF, 2, 1);
+#define XSPI_SR_VALUE (R_XSPI_SR_TCF_MASK | R_XSPI_SR_FTF_MASK)
 
 /*
  * True for the offsets of the plain RW registers. SR, FCR and DR have

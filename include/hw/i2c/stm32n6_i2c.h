@@ -14,11 +14,15 @@
  *
  * Model scope (see hw/i2c/stm32n6_i2c.c for the behavioural contract):
  *   - controller (master) mode on a QEMU I2CBus: START / repeated START /
- *     STOP, 7-bit and 10-bit addressing, byte-wise TXDR/RXDR moves, the
- *     NBYTES/RELOAD/AUTOEND byte counter with TXIS/RXNE/TC/TCR/STOPF/NACKF,
+ *     STOP, 7-bit (SADD[7:1]) and 10-bit (11110 A9 A8 header) addressing,
+ *     byte-wise TXDR/RXDR moves, the NBYTES/RELOAD/AUTOEND byte counter
+ *     with TXIS/RXNE/TC/TCR/STOPF/NACKF; CR2 set-only condition bits are
+ *     stored and cleared by hardware, and a START written during an
+ *     AUTOEND=0 transfer is deferred to the end of NBYTES,
  *   - target (slave) mode for the enabled own addresses OAR1/OAR2 and the
- *     general call, through an embedded "stm32n6-i2c-target" I2C slave
- *     attached to this device's own bus,
+ *     general call (only while PE=1; OA2MSK excludes reserved addresses)
+ *     through an embedded "stm32n6-i2c-target" I2C slave attached to this
+ *     device's own bus; target overrun NACKs the lost byte,
  *   - SCL/SDA timing is not wired to pads: bus phases advance on
  *     QEMU_CLOCK_VIRTUAL at the rate derived from TIMINGR and "clk-hz", so
  *     polled flags make forward progress without any busy waiting,
@@ -149,6 +153,7 @@ struct Stm32n6I2cState {
     uint32_t phase;             /* enum Stm32n6I2cPhase */
     uint32_t remaining;         /* bytes left in the current NBYTES cycle */
     bool own_transfer;          /* this controller holds the bus transaction */
+    bool restart_pending;       /* repeated START latched until NBYTES ends */
 
     /* target (mode) bookkeeping */
     bool target_active;         /* addressed as a target by a controller */

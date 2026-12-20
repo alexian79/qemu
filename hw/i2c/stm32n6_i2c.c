@@ -21,12 +21,17 @@
  * Controller (master) behaviour implemented:
  *  - CR2.START generates START (or a repeated START: the QEMU bus has no
  *    repeated-start primitive, so the current transaction is closed and the
- *    new one opened). While another transaction holds the bus the START is
- *    postponed and BUSY stays set, re-checked every byte time.
- *  - the address phase (7-bit, or the full 10-bit header/second-byte/
- *    restart sequence) runs in one phase; CR2.START is then cleared by
- *    hardware. A NACK on the address sets NACKF, does not set TXIS and
- *    triggers the automatic STOP, as documented.
+ *    new one opened). A START written while a controller transfer is
+ *    ongoing with AUTOEND=0 and NBYTES still in flight is latched and issued
+ *    when the NBYTES transfer completes. While another transaction holds
+ *    the bus the START is postponed and BUSY stays set, re-checked every
+ *    byte time. The CR2 set-only bits (START/STOP/NACK/PECBYTE) store
+ *    written 1s, ignore written 0s, and are cleared only by hardware.
+ *  - the address phase (7-bit SADD[7:1], or the full 10-bit header
+ *    11110 A9 A8 / second byte / restart sequence) runs in one phase;
+ *    CR2.START is then cleared by hardware. A NACK on the address sets
+ *    NACKF, does not set TXIS and triggers the automatic STOP, as
+ *    documented.
  *  - the NBYTES counter drives TXIS/RXNE per byte. On the last received
  *    byte the controller NACKs it before accepting it. When NBYTES reaches
  *    zero: RELOAD sets TCR (stretched until NBYTES is rewritten with a
@@ -44,18 +49,23 @@
  *
  * Target (slave) behaviour is carried by the embedded
  * "stm32n6-i2c-target" I2C slave on this device's own bus: address match
- * (OAR1 7/10-bit, OAR2 with its mask, general call when GCEN) sets
+ * (OAR1 7-bit OA1[7:1]/10-bit, OAR2 with its mask and reserved-address
+ * exclusion, general call when GCEN) only while PE=1, sets
  * ADDR/DIR/ADDCODE, byte moves fill RXDR / drain TXDR with RXNE/TXE/TXIS,
  * CR2.NACK controls the acknowledge of a received byte, a NACK on a
  * transmitted byte sets NACKF and a STOP sets STOPF. QEMU slaves cannot
  * stretch an external controller's clock, so RXNE/TXNE back-pressure is
- * modeled the way NOSTRETCH=1 hardware behaves: the offending byte is lost
- * and OVR is set.
+ * modeled the way NOSTRETCH=1 hardware behaves: the offending byte is lost,
+ * OVR is set, and the overrun is NACKed automatically.
  *
  * Register access: byte, halfword and word accesses are accepted; a
- * sub-word write is a read-modify-write of the enclosing 32-bit register,
- * so the set-only bits (CR2 START/STOP/NACK/PECBYTE, ISR TXE/TXIS) keep
- * their semantics. ISR BUSY is a live bus observation computed on read.
+ * sub-word write is a read-modify-write of the enclosing 32-bit register
+ * (the bits actually written are tracked separately so set-only CR2
+ * START/STOP/NACK/PECBYTE and ISR TXE/TXIS keep their semantics). Writes
+ * follow RM0486 access rules: TXDR only while TXE=1, PECR read-only,
+ * OAR1/OAR2 address fields only while OA1EN/OA2EN=0, CR1 noise filter /
+ * NOSTRETCH / WUPEN and TIMINGR only while PE=0; reserved bits read zero.
+ * ISR BUSY is a live bus observation computed on read.
  */
 
 #include "qemu/osdep.h"
@@ -87,11 +97,17 @@
 #define CR1_STOPIE      BIT(5)
 #define CR1_TCIE        BIT(6)
 #define CR1_ERRIE       BIT(7)
+#define CR1_DNF_SHIFT   8
+#define CR1_DNF_MASK    (0xFu << CR1_DNF_SHIFT)
+#define CR1_ANFOFF      BIT(12)
 #define CR1_SBC         BIT(16)
 #define CR1_NOSTRETCH   BIT(17)
+#define CR1_WUPEN       BIT(18)
 #define CR1_GCEN        BIT(19)
 #define CR1_ADDRACLR    BIT(30)
 #define CR1_STOPFACLR   BIT(31)
+/* documented CR1 bits (bits 13 and 25..29 are reserved) */
+#define CR1_MASK        0xC1FFDFFFu
 
 #define CR2_SADD_MASK       0x3ffu
 #define CR2_RD_WRN          BIT(10)
@@ -107,15 +123,23 @@
 #define CR2_PECBYTE         BIT(26)
 /* writing 0 to these bits has no effect (RM0486 63.9.2) */
 #define CR2_STICKY          (CR2_START | CR2_STOP | CR2_NACK | CR2_PECBYTE)
+/* documented CR2 bits (bits 31:27 are reserved) */
+#define CR2_MASK            0x07FFFFFFu
 
 #define OAR1_OA1_MASK       0x3ffu
 #define OAR1_OA1MODE        BIT(10)
 #define OAR1_OA1EN          BIT(15)
+#define OAR1_MASK           (OAR1_OA1_MASK | OAR1_OA1MODE | OAR1_OA1EN)
 #define OAR2_OA2_SHIFT      1
 #define OAR2_OA2_MASK       0x7fu
 #define OAR2_OA2MSK_SHIFT   8
 #define OAR2_OA2MSK_MASK    0x7u
 #define OAR2_OA2EN          BIT(15)
+#define OAR2_MASK           ((OAR2_OA2_MASK << OAR2_OA2_SHIFT) | \
+                             (OAR2_OA2MSK_MASK << OAR2_OA2MSK_SHIFT) | \
+                             OAR2_OA2EN)
+/* TIMINGR: bits 27:24 are reserved */
+#define TIMINGR_MASK        0xF0FFFFFFu
 
 #define ISR_TXE         BIT(0)
 #define ISR_TXIS        BIT(1)
@@ -155,10 +179,11 @@
                          ICR_ALERTCF)
 
 /* 10-bit header, 7-bit half: 1111 0 A9 A8 */
-#define I2C_10BIT_HEADER(a) (0x78u | (((a) >> 9) & 0x3u))
+#define I2C_10BIT_HEADER(a) (0x78u | (((a) >> 8) & 0x3u))
 
 static void stm32n6_i2c_update_irq(Stm32n6I2cState *s);
 static void stm32n6_i2c_sync_target_address(Stm32n6I2cState *s);
+static void stm32n6_i2c_request_start(Stm32n6I2cState *s);
 
 static void stm32n6_i2c_raise(Stm32n6I2cState *s, uint32_t flags)
 {
@@ -235,6 +260,7 @@ static void stm32n6_i2c_arm(Stm32n6I2cState *s, int64_t delay_ns)
 
 static void stm32n6_i2c_release(Stm32n6I2cState *s)
 {
+    s->restart_pending = false;
     if (s->own_transfer) {
         i2c_end_transfer(s->bus);
         s->own_transfer = false;
@@ -256,6 +282,11 @@ static void stm32n6_i2c_eot(Stm32n6I2cState *s)
     }
     s->phase = STM32N6_I2C_PH_TC;
     stm32n6_i2c_raise(s, ISR_TC);
+    if (s->restart_pending) {
+        /* repeated START latched during the NBYTES transfer */
+        s->restart_pending = false;
+        stm32n6_i2c_request_start(s);
+    }
 }
 
 /* address acknowledged: prime the data phase */
@@ -299,7 +330,9 @@ static void stm32n6_i2c_address_phase(Stm32n6I2cState *s)
     s->own_transfer = true;
 
     if (!(s->cr2 & CR2_ADD10)) {
-        nack = i2c_start_transfer(s->bus, addr & 0x7fu,
+        /* 7-bit mode: SADD[7:1] holds the address (SADD[9:8:0] are
+         * don't care) */
+        nack = i2c_start_transfer(s->bus, (addr >> 1) & 0x7fu,
                                   (s->cr2 & CR2_RD_WRN) != 0);
     } else if ((s->cr2 & (CR2_RD_WRN | CR2_HEAD10R)) ==
                (CR2_RD_WRN | CR2_HEAD10R)) {
@@ -366,6 +399,7 @@ static void stm32n6_i2c_rx_byte(Stm32n6I2cState *s)
 
 static void stm32n6_i2c_stop_phase(Stm32n6I2cState *s)
 {
+    s->restart_pending = false;
     s->cr2 &= ~CR2_STOP;
     stm32n6_i2c_release(s);
     s->phase = STM32N6_I2C_PH_NONE;
@@ -395,6 +429,7 @@ static void stm32n6_i2c_bus_watch(Stm32n6I2cState *s)
     /* the controller switches back to target mode and drops START */
     s->own_transfer = false;
     s->phase = STM32N6_I2C_PH_NONE;
+    s->restart_pending = false;
     s->cr2 &= ~CR2_START;
     stm32n6_i2c_raise(s, ISR_ARLO);
 }
@@ -407,6 +442,16 @@ static void stm32n6_i2c_request_start(Stm32n6I2cState *s)
     }
     /* setting START clears TC */
     s->isr &= ~ISR_TC;
+    if (s->own_transfer && !(s->cr2 & CR2_AUTOEND) &&
+        s->remaining > 0 &&
+        s->phase != STM32N6_I2C_PH_NONE &&
+        s->phase != STM32N6_I2C_PH_STOP) {
+        /* controller already owns the bus with AUTOEND=0 and NBYTES still
+         * in flight: defer the repeated START to the end of the transfer */
+        s->restart_pending = true;
+        stm32n6_i2c_update_irq(s);
+        return;
+    }
     if (s->own_transfer) {
         /* repeated START: close the transaction, then open the new one */
         stm32n6_i2c_release(s);
@@ -424,6 +469,7 @@ static void stm32n6_i2c_request_start(Stm32n6I2cState *s)
 
 static void stm32n6_i2c_request_stop(Stm32n6I2cState *s)
 {
+    s->restart_pending = false;
     if (s->phase == STM32N6_I2C_PH_NONE && !s->own_transfer) {
         /* STOPF is only flagged when the peripheral is involved */
         s->cr2 &= ~CR2_STOP;
@@ -470,10 +516,23 @@ static void stm32n6_i2c_tick(void *opaque)
 static void stm32n6_i2c_write_cr1(Stm32n6I2cState *s, uint32_t value)
 {
     bool was_enabled = (s->cr1 & CR1_PE) != 0;
+    uint32_t v = value & CR1_MASK;
 
-    s->cr1 = value;
-    if (was_enabled && !(value & CR1_PE)) {
-        /* clearing PE resets the state machines and the status bits */
+    if (was_enabled) {
+        /* NOSTRETCH, ANFOFF, DNF and WUPEN can only be programmed while
+         * the peripheral is disabled (PE=0) */
+        v = (v & ~(CR1_NOSTRETCH | CR1_ANFOFF | CR1_DNF_MASK | CR1_WUPEN)) |
+            (s->cr1 & (CR1_NOSTRETCH | CR1_ANFOFF | CR1_DNF_MASK |
+                       CR1_WUPEN));
+    }
+    if ((v & CR1_WUPEN) && (v & CR1_DNF_MASK)) {
+        /* WUPEN can be set only when DNF[3:0] = 0000 */
+        v &= ~CR1_WUPEN;
+    }
+
+    s->cr1 = v;
+    if (was_enabled && !(v & CR1_PE)) {
+        /* clearing PE resets the state machines, status bits and PEC */
         timer_del(s->timer);
         stm32n6_i2c_release(s);
         s->phase = STM32N6_I2C_PH_NONE;
@@ -482,28 +541,39 @@ static void stm32n6_i2c_write_cr1(Stm32n6I2cState *s, uint32_t value)
         s->target_addr10 = false;
         s->target_first_byte = false;
         s->isr = ISR_RESET;
-        s->cr2 &= ~(CR2_START | CR2_STOP | CR2_NACK | CR2_PECBYTE);
+        s->cr2 &= ~CR2_STICKY;
+        s->pecr = 0;
+        s->restart_pending = false;
     }
     stm32n6_i2c_update_irq(s);
 }
 
-static void stm32n6_i2c_write_cr2(Stm32n6I2cState *s, uint32_t value)
+static void stm32n6_i2c_write_cr2(Stm32n6I2cState *s, uint32_t value,
+                                  uint32_t written)
 {
     uint32_t prev = s->cr2;
-    bool start = (value & CR2_START) != 0;
-    bool stop = (value & CR2_STOP) != 0;
+    bool start = (written & CR2_START) != 0;
+    bool stop = (written & CR2_STOP) != 0;
+    bool new_start = start && !(prev & CR2_START);
+    bool new_stop = stop && !(prev & CR2_STOP);
 
-    s->cr2 = (value & ~CR2_STICKY) | (prev & CR2_STICKY);
+    value &= CR2_MASK;
+    /* set-only bits: writing 1 sets them, writing 0 has no effect */
+    s->cr2 = (value & ~CR2_STICKY) | (prev & CR2_STICKY) |
+             (written & CR2_STICKY);
 
     if (start && stop) {
         /* contradictory condition request: misplaced START/STOP */
         s->cr2 &= ~(CR2_START | CR2_STOP);
+        if (!(s->cr1 & CR1_PE)) {
+            s->cr2 &= ~CR2_STICKY;
+        }
         stm32n6_i2c_raise(s, ISR_BERR);
         return;
     }
     if (!(s->cr1 & CR1_PE)) {
-        /* PE = 0 holds the condition bits at their reset value */
-        s->cr2 &= ~(CR2_START | CR2_STOP);
+        /* PE = 0 holds every condition bit at its reset value */
+        s->cr2 &= ~CR2_STICKY;
         return;
     }
     /*
@@ -511,84 +581,113 @@ static void stm32n6_i2c_write_cr2(Stm32n6I2cState *s, uint32_t value)
      * value; the reload releases the SCL stretch and resumes the transfer.
      */
     if (s->phase == STM32N6_I2C_PH_TCR &&
-        ((value >> CR2_NBYTES_SHIFT) & CR2_NBYTES_MASK)) {
+        ((written >> CR2_NBYTES_SHIFT) & CR2_NBYTES_MASK)) {
         s->isr &= ~ISR_TCR;
         stm32n6_i2c_data_begin(s);
         stm32n6_i2c_update_irq(s);
         return;
     }
-    if (start) {
+    if (new_start) {
         stm32n6_i2c_request_start(s);
     }
-    if (stop) {
+    if (new_stop) {
         stm32n6_i2c_request_stop(s);
     }
 }
 
-static void stm32n6_i2c_write_isr(Stm32n6I2cState *s, uint32_t value)
+static void stm32n6_i2c_write_isr(Stm32n6I2cState *s, uint32_t written)
 {
     /*
      * ISR is read-only except for the two software-settable bits:
      * TXE may be written to 1 to flush TXDR, TXIS may be written to 1 only
      * with NOSTRETCH set, to force the event (RM0486 63.9.7).
      */
-    if (value & ISR_TXE) {
+    if (written & ISR_TXE) {
+        s->isr |= ISR_TXE;
         if (s->phase == STM32N6_I2C_PH_TXDATA) {
-            /* flush: the byte queued for the shift register is dropped */
+            /* flush: the byte queued for the shift register is dropped;
+             * TXDR is empty again, so the transmitter waits with TXIS */
             timer_del(s->timer);
             s->phase = STM32N6_I2C_PH_TXWAIT;
+            s->isr |= ISR_TXIS;
         }
-        s->isr |= ISR_TXE;
     }
-    if ((value & ISR_TXIS) && (s->cr1 & CR1_NOSTRETCH)) {
+    if ((written & ISR_TXIS) && (s->cr1 & CR1_NOSTRETCH)) {
         s->isr |= ISR_TXIS;
     }
     stm32n6_i2c_update_irq(s);
 }
 
 static void stm32n6_i2c_write_reg(Stm32n6I2cState *s, hwaddr offset,
-                                  uint32_t value)
+                                  uint32_t value, uint32_t written)
 {
     switch (offset) {
     case STM32N6_I2C_CR1:
         stm32n6_i2c_write_cr1(s, value);
         return;
     case STM32N6_I2C_CR2:
-        stm32n6_i2c_write_cr2(s, value);
+        stm32n6_i2c_write_cr2(s, value, written);
         return;
-    case STM32N6_I2C_OAR1:
-        s->oar1 = value;
+    case STM32N6_I2C_OAR1: {
+        uint32_t v = value & OAR1_MASK;
+
+        if (s->oar1 & OAR1_OA1EN) {
+            /* OA1 and OA1MODE are writable only while OA1EN = 0 */
+            v = (s->oar1 & ~OAR1_OA1EN) | (value & OAR1_OA1EN);
+        }
+        s->oar1 = v;
         /* the QOM address of the target endpoint follows OAR1 */
         stm32n6_i2c_sync_target_address(s);
         return;
-    case STM32N6_I2C_OAR2:
-        s->oar2 = value;
+    }
+    case STM32N6_I2C_OAR2: {
+        uint32_t v = value & OAR2_MASK;
+
+        if (s->oar2 & OAR2_OA2EN) {
+            /* OA2 and OA2MSK are writable only while OA2EN = 0 */
+            v = (s->oar2 & ~OAR2_OA2EN) | (value & OAR2_OA2EN);
+        }
+        s->oar2 = v;
         return;
+    }
     case STM32N6_I2C_TIMINGR:
-        s->timingr = value;
+        if (s->cr1 & CR1_PE) {
+            qemu_log_mask(LOG_GUEST_ERROR,
+                          "stm32n6-i2c%" PRIu8 ": TIMINGR must be configured "
+                          "while PE=0\n", s->instance);
+            return;
+        }
+        s->timingr = value & TIMINGR_MASK;
         return;
     case STM32N6_I2C_TIMEOUTR:
         s->timeoutr = value;
         return;
     case STM32N6_I2C_ISR:
-        stm32n6_i2c_write_isr(s, value);
+        stm32n6_i2c_write_isr(s, written);
         return;
     case STM32N6_I2C_ICR:
         /*
          * ADDRCF sits one bit below ADDR; every other clear bit lines up
-         * with the ISR flag it clears.
+         * with the ISR flag it clears. ADDRCF also clears CR2.START.
          */
+        if (value & ICR_ADDRCF) {
+            s->cr2 &= ~CR2_START;
+        }
         s->isr &= ~(((value & ICR_ADDRCF) << 1) |
                     (value & (ICR_CLEARABLE & ~ICR_ADDRCF)));
         stm32n6_i2c_update_irq(s);
         return;
     case STM32N6_I2C_PECR:
-        s->pecr = value & 0xff;
+        /* read-only register */
         return;
     case STM32N6_I2C_RXDR:
         /* read-only register */
         return;
     case STM32N6_I2C_TXDR:
+        if (!(s->isr & ISR_TXE)) {
+            /* TXDR bits can be written only when TXE=1 (RM0486 63.9.11) */
+            return;
+        }
         s->txdr = value & 0xff;
         s->isr &= ~(ISR_TXE | ISR_TXIS);
         if (s->phase == STM32N6_I2C_PH_TXWAIT) {
@@ -625,7 +724,7 @@ static uint32_t stm32n6_i2c_reg_value(Stm32n6I2cState *s, hwaddr offset)
     case STM32N6_I2C_ICR:
         return 0;
     case STM32N6_I2C_PECR:
-        return s->pecr;
+        return s->pecr & 0xff;
     case STM32N6_I2C_RXDR:
         return s->rxdr;
     case STM32N6_I2C_TXDR:
@@ -687,19 +786,23 @@ static void stm32n6_i2c_write(void *opaque, hwaddr offset, uint64_t value,
     stm32n6_i2c_bus_watch(s);
 
     if (offset >= STM32N6_I2C_REG_END) {
-        stm32n6_i2c_write_reg(s, offset, (uint32_t)value);
+        stm32n6_i2c_write_reg(s, offset, (uint32_t)value, 0);
         return;
     }
     if (reg == STM32N6_I2C_RXDR) {
         /* read-only register: no read-modify-write of RXDR either */
-        stm32n6_i2c_write_reg(s, reg, 0);
+        stm32n6_i2c_write_reg(s, reg, 0, 0);
         return;
     }
-    /* sub-word writes merge into the enclosing 32-bit register */
-    stm32n6_i2c_write_reg(s, reg,
-                          (stm32n6_i2c_reg_value(s, reg) &
-                           ~(mask << shift)) |
-                          (((uint32_t)value << shift) & (mask << shift)));
+    /* sub-word writes merge into the enclosing 32-bit register; the bits
+     * actually written are passed separately for set-only semantics */
+    {
+        uint32_t wmask = mask << shift;
+        uint32_t written = ((uint32_t)value << shift) & wmask;
+        uint32_t merged = (stm32n6_i2c_reg_value(s, reg) & ~wmask) | written;
+
+        stm32n6_i2c_write_reg(s, reg, merged, written);
+    }
 }
 
 static const MemoryRegionOps stm32n6_i2c_ops = {
@@ -724,6 +827,10 @@ static const MemoryRegionOps stm32n6_i2c_ops = {
 
 static bool stm32n6_i2c_target_hit(const Stm32n6I2cState *m, uint8_t address)
 {
+    if (!(m->cr1 & CR1_PE)) {
+        /* PE=0 releases SCL/SDA and resets the target state machines */
+        return false;
+    }
     if (m->oar1 & OAR1_OA1EN) {
         uint32_t oa1 = m->oar1 & OAR1_OA1_MASK;
 
@@ -733,7 +840,8 @@ static bool stm32n6_i2c_target_hit(const Stm32n6I2cState *m, uint8_t address)
             if (address == I2C_10BIT_HEADER(oa1)) {
                 return true;
             }
-        } else if (address == (oa1 & 0x7fu)) {
+        } else if (address == ((oa1 >> 1) & 0x7fu)) {
+            /* 7-bit mode: OA1[7:1] holds the address */
             return true;
         }
     }
@@ -741,11 +849,12 @@ static bool stm32n6_i2c_target_hit(const Stm32n6I2cState *m, uint8_t address)
         uint32_t oa2 = (m->oar2 >> OAR2_OA2_SHIFT) & OAR2_OA2_MASK;
         uint32_t msk = (m->oar2 >> OAR2_OA2MSK_SHIFT) & OAR2_OA2MSK_MASK;
 
-        if (msk >= 7) {
-            /* all bits masked: acknowledge any address (SMBus behaviour) */
-            return true;
+        /* as soon as OA2MSK != 0, reserved addresses 0000xxx / 1111xxx
+         * are never acknowledged even if the comparison matches */
+        if (msk != 0 && (address <= 0x07 || address >= 0x78)) {
+            return false;
         }
-        if ((address >> msk) == (oa2 >> msk)) {
+        if (msk >= 7 || (address >> msk) == (oa2 >> msk)) {
             return true;
         }
     }
@@ -759,8 +868,8 @@ static bool stm32n6_i2c_target_match(I2CSlave *slave, uint8_t address,
     Stm32n6I2cState *m = t->i2c;
     I2CNode *node;
 
-    if (!m || m->own_transfer) {
-        /* our own controller owns the bus: never acknowledge ourselves */
+    if (!m || !(m->cr1 & CR1_PE) || m->own_transfer) {
+        /* PE=0 or our own controller owns the bus: never acknowledge */
         return false;
     }
     if (broadcast) {
@@ -788,6 +897,7 @@ static void stm32n6_i2c_target_begin(Stm32n6I2cState *m, bool read_dir)
      */
     if (m->cr2 & CR2_START) {
         m->cr2 &= ~CR2_START;
+        m->restart_pending = false;
         if (m->phase == STM32N6_I2C_PH_STARTWAIT ||
             m->phase == STM32N6_I2C_PH_ADDR) {
             timer_del(m->timer);
@@ -873,10 +983,12 @@ static int stm32n6_i2c_target_send(I2CSlave *slave, uint8_t data)
     if (m->isr & ISR_RXNE) {
         /*
          * RXNE back-pressure is modeled as NOSTRETCH behaviour: the byte
-         * cannot be taken, it is lost and OVR is set (RM0486 63.4.7).
+         * cannot be taken, it is lost and OVR is set. An overrun in target
+         * receiver NOSTRETCH mode automatically generates a NACK whatever
+         * the CR2.NACK value (RM0486 63.9.2).
          */
         stm32n6_i2c_raise(m, ISR_OVR);
-        return 0;
+        return -1;
     }
     m->rxdr = data;
     stm32n6_i2c_raise(m, ISR_RXNE);
@@ -938,7 +1050,7 @@ static void stm32n6_i2c_sync_target_address(Stm32n6I2cState *s)
 {
     uint32_t oa1 = s->oar1 & OAR1_OA1_MASK;
     uint8_t a7 = (s->oar1 & OAR1_OA1MODE) ? I2C_10BIT_HEADER(oa1)
-                                          : (uint8_t)(oa1 & 0x7fu);
+                                          : (uint8_t)((oa1 >> 1) & 0x7fu);
 
     i2c_slave_set_address(I2C_SLAVE(&s->target),
                           (s->oar1 & OAR1_OA1EN) ? a7 : 0);
@@ -969,6 +1081,7 @@ static void stm32n6_i2c_reset_hold(Object *obj, ResetType type)
     s->target_addr10 = false;
     s->target_first_byte = false;
     s->match_addr = 0;
+    s->restart_pending = false;
 
     stm32n6_i2c_sync_target_address(s);
     for (i = 0; i < STM32N6_I2C_IRQ_COUNT; i++) {
@@ -984,7 +1097,7 @@ static void stm32n6_i2c_reset_hold(Object *obj, ResetType type)
  */
 static const VMStateDescription vmstate_stm32n6_i2c = {
     .name = TYPE_STM32N6_I2C,
-    .version_id = 1,
+    .version_id = 2,
     .minimum_version_id = 1,
     .fields = (VMStateField[]) {
         VMSTATE_UINT32(cr1, Stm32n6I2cState),
@@ -1004,6 +1117,7 @@ static const VMStateDescription vmstate_stm32n6_i2c = {
         VMSTATE_BOOL(target_addr10, Stm32n6I2cState),
         VMSTATE_BOOL(target_first_byte, Stm32n6I2cState),
         VMSTATE_UINT32(match_addr, Stm32n6I2cState),
+        VMSTATE_BOOL_V(restart_pending, Stm32n6I2cState, 2),
         VMSTATE_TIMER_PTR(timer, Stm32n6I2cState),
         VMSTATE_END_OF_LIST()
     }
@@ -1042,6 +1156,16 @@ static void stm32n6_i2c_realize(DeviceState *dev, Error **errp)
     stm32n6_i2c_sync_target_address(s);
 }
 
+static void stm32n6_i2c_finalize(Object *obj)
+{
+    Stm32n6I2cState *s = STM32N6_I2C(obj);
+
+    if (s->timer) {
+        timer_del(s->timer);
+        timer_free(s->timer);
+    }
+}
+
 static void stm32n6_i2c_class_init(ObjectClass *klass, const void *data)
 {
     DeviceClass *dc = DEVICE_CLASS(klass);
@@ -1059,6 +1183,7 @@ static const TypeInfo stm32n6_i2c_info = {
     .parent = TYPE_SYS_BUS_DEVICE,
     .instance_size = sizeof(Stm32n6I2cState),
     .instance_init = stm32n6_i2c_init,
+    .instance_finalize = stm32n6_i2c_finalize,
     .class_init = stm32n6_i2c_class_init,
 };
 

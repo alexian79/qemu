@@ -167,7 +167,7 @@ static int stm32n6_csi_can_receive(void *opaque)
     if (!qemu_chr_fe_backend_connected(&s->chr)) {
         return 0;
     }
-    return STM32N6_CSI_STAGE_SIZE;
+    return (int)(sizeof(s->stage) - s->stage_len);
 }
 
 static void stm32n6_csi_receive(void *opaque, const uint8_t *buf, int size)
@@ -182,8 +182,10 @@ static void stm32n6_csi_receive(void *opaque, const uint8_t *buf, int size)
          * too.
          */
         s->stage_len = 0;
-        s->cap_status |= R_CSI_CAP_STATUS_LINE_OVERFLOW_MASK;
-        stm32n6_csi_update_irq(s);
+        if (FIELD_EX32(s->cap_ctrl, CSI_CAP_CTRL, ENABLE)) {
+            s->cap_status |= R_CSI_CAP_STATUS_LINE_OVERFLOW_MASK;
+            stm32n6_csi_update_irq(s);
+        }
         return;
     }
     memcpy(s->stage + s->stage_len, buf, size);
@@ -353,6 +355,14 @@ static void stm32n6_csi_realize(DeviceState *dev, Error **errp)
                              stm32n6_csi_receive, NULL, NULL, s, NULL, true);
 }
 
+static int stm32n6_csi_post_load(void *opaque, int version_id)
+{
+    Stm32n6CsiState *s = STM32N6_CSI(opaque);
+
+    stm32n6_csi_update_irq(s);
+    return 0;
+}
+
 static const Property stm32n6_csi_properties[] = {
     DEFINE_PROP_CHR("chr", Stm32n6CsiState, chr),
 };
@@ -361,6 +371,7 @@ static const VMStateDescription vmstate_stm32n6_csi = {
     .name = TYPE_STM32N6_CSI,
     .version_id = 1,
     .minimum_version_id = 1,
+    .post_load = stm32n6_csi_post_load,
     .fields = (VMStateField[]) {
         VMSTATE_UINT32_ARRAY(regs, Stm32n6CsiState, STM32N6_CSI_NR_REGS),
         VMSTATE_UINT32(phy_prcr, Stm32n6CsiState),

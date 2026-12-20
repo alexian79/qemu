@@ -25,11 +25,12 @@
 OBJECT_DECLARE_SIMPLE_TYPE(Stm32n6ExtiState, STM32N6_EXTI)
 
 /*
- * MMIO window. The CMSIS EXTI_TypeDef ends at 0x0A4 (EMR3); the model
- * covers the whole 0x1000 window the machine decodes at the EXTI base so
- * no access inside the window faults.
+ * MMIO window. RM0486 maps EXTI at 0x46025000..0x460253FF (a 0x400 slot);
+ * the CMSIS EXTI_TypeDef ends at 0x0A4 (EMR3). The model covers that 0x400
+ * slot; accesses to the former 0x400..0xFFF reserved tail are rejected
+ * rather than backed by storage.
  */
-#define STM32N6_EXTI_MMIO_SIZE 0x1000
+#define STM32N6_EXTI_MMIO_SIZE 0x400
 
 /*
  * Event inputs. RM0486 table 138 defines 73 usable event lines whose
@@ -45,7 +46,8 @@ OBJECT_DECLARE_SIMPLE_TYPE(Stm32n6ExtiState, STM32N6_EXTI)
 #define STM32N6_EXTI_IN_NAME "in"
 
 /*
- * EXTI_EXTICRx (GPIO port selection for lines 0..15) is stored so
+ * EXTI_EXTICRx (GPIO port selection for lines 0..15) is stored as four
+ * 8-bit port-code fields per register (bits 7:0, 15:8, 23:16, 31:24) so
  * configuration reads back, but it never steers an input: line "in" n is
  * the already-muxed event for EXTI index n, so port selection stays the
  * machine's job.

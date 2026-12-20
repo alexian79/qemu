@@ -20,12 +20,12 @@
  * bits keep the 0x00400000 reset pattern whatever the guest writes. STATUS is
  * read-only and composed:
  *
- *   DLL_LOCK      the DLL is enabled for its configured mode. Lock mode
- *                 (DLL_BYP_EN = 0) needs DLL_EN; bypass / pure-delay mode
- *                 (DLL_BYP_EN = 1) has no lock sequence at all (RM 31.4.3), so
- *                 asserting the ready flag on the enable write is the honest
- *                 model of "the delay block can be used" and keeps the
- *                 documented "enable, poll DLL_LOCK" sequence terminating.
+ *   DLL_LOCK      the DLL is locked to the input frequency. In lock mode
+ *                 (DLL_BYP_EN = 0) the model asserts it once DLL_EN = 1 (ready
+ *                 semantics without simulating the lock delay); in bypass /
+ *                 pure-delay mode (DLL_BYP_EN = 1) the hardware runs no lock
+ *                 sequence (RM 31.4.3), so DLL_LOCK stays 0, as it does for
+ *                 the reserved bypass command DLL_BYP_CMD = 0.
  *   RX_TAP_SEL_ACK  always set: RX_TAP_SEL is applied immediately, there is no
  *                 delay-line settling state (also the reset value of the bit).
  *
@@ -73,8 +73,14 @@ static uint32_t stm32n6_dlyb_status(const Stm32n6DlybState *s)
 {
     /* RX_TAP_SEL_ACK is the reset value of STATUS (0x00000002): always set */
     uint32_t v = STM32N6_DLYB_STATUS_RESET & R_STATUS_RX_TAP_SEL_ACK_MASK;
+    bool bypass = FIELD_EX32(s->cfg, CFG, DLL_BYP_EN) != 0;
 
-    if (FIELD_EX32(s->cfg, CFG, DLL_BYP_EN) || FIELD_EX32(s->cfg, CFG, DLL_EN)) {
+    /*
+     * RM0486 31.5.2: DLL_LOCK indicates the DLL is locked to the input
+     * frequency. That lock sequence exists only in lock mode with DLL_EN = 1;
+     * bypass mode runs no lock sequence and DLL_BYP_CMD = 0 is reserved.
+     */
+    if (!bypass && FIELD_EX32(s->cfg, CFG, DLL_EN)) {
         v |= R_STATUS_DLL_LOCK_MASK;
     }
     return v;

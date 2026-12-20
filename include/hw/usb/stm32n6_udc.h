@@ -160,11 +160,12 @@ struct Stm32n6UdcState {
     uint8_t *rxfifo;
     unsigned rx_head;
     unsigned rx_count;
-    /* bytes made readable by popped status words, and bytes accepted */
+    /* bytes made readable by popped status words */
     unsigned rx_granted;
     /* partial-word state of the Rx FIFO window (byte reads of a tail) */
     hwaddr rx_word_addr;
     unsigned rx_word_keep;
+    /* bytes accepted into the FIFO not yet consumed by a read or discarded */
     unsigned rx_expected;
     Stm32n6UdcRxSts *rxsts;
     unsigned rxsts_head;
@@ -180,7 +181,8 @@ struct Stm32n6UdcState {
      * guest driver has taken the request out of the Rx FIFO, the number of
      * IN data-stage bytes mirrored out of EP0's Tx FIFO into the core's
      * control buffer, and the number of OUT data-stage bytes collected back
-     * out of that buffer into the shared Rx FIFO.
+     * out of that buffer into the shared Rx FIFO (delivered one armed EP0
+     * packet at a time, with DOEPTSIZ0 decremented as each packet goes in).
      */
     USBPacket *ep0_packet;
     unsigned ep0_mirrored;

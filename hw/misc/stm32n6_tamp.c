@@ -43,12 +43,15 @@
  *    security, temperature, VBAT, active-tamper match...) are modelled
  *    only as flag bits: their enable, mask and clear paths work but no
  *    source ever raises them.
- *  - Active tamper (ATCR1.FLTEN, TAMP_OUTx/TAMP_ALARMx, ATOR) and the
- *    FLTCR debounce filter timing are stored, never driven.
+ *  - Active tamper (ATCR1.FLTEN, TAMP_OUTx/TAMP_ALARMx) and the FLTCR
+ *    debounce filter timing are stored, never driven; ATOR is a read-only
+ *    status register and reads 0.
  *  - CR3 ITAMPxPOM: internal tampers never fire, so the potential-mode
  *    bits there have no observable effect.
- *  - The counter and backup registers survive warm resets (they are
- *    backup-domain state); no VBAT / power-loss model.
+ *  - Backup-domain power loss is not modelled: a single reset level is
+ *    used, so the counter and backup registers are reset to their
+ *    RM0486 table 602 reset values on every QEMU reset (hardware keeps
+ *    them across system resets).
  *  - The tamper event "TAMP_OUT" pulse routing (CR1 BKP, RTC TAMPOE) is
  *    not wired; only the two "irq" outputs are observable.
  */
@@ -76,19 +79,19 @@
 #define CR2_WMASK         (CR2_TAMP_POM | CR2_TAMP_MSK | CR2_BKBLOCK | \
                            CR2_TAMP_TRG)
 
-/* TAMP_CR3: ITAMP1..9 POM bits 24:16, ITAMP11 POM bit 26 */
-#define CR3_WMASK         0x05ff0000u
+/* TAMP_CR3: ITAMP1..9 POM bits 8:0, ITAMP11 POM bit 10 */
+#define CR3_WMASK         0x000005ffu
 
 /* TAMP_FLTCR (positions per CMSIS): FREQ 2:0, FLT 4:3, PRCH 6:5, PUDIS 7 */
 #define FLTCR_TAMPFLT(v)  (((v) >> 3) & 3u)
 #define FLTCR_WMASK       0xffu
 
-/* ATCR1: AM 6:0, ATOSEL1..4 15:8, ATCKSEL 18:16, ATPER 29:24,
+/* ATCR1: AM 6:0, ATOSEL1..4 15:8, ATCKSEL 19:16, ATPER 26:24,
  * ATOSHARE 30, FLTEN 31 */
-#define ATCR1_WMASK       0xff07ff7fu
+#define ATCR1_WMASK       0xc70fff7fu
 
-/* ATCR2: ATOSEL1..7, 3 bits each starting at bit 8 */
-#define ATCR2_WMASK       0x07ffffffu
+/* ATCR2: ATOSEL1..7, 3 bits each starting at bit 8 (bits 28:8) */
+#define ATCR2_WMASK       0x1fffff00u
 
 /* TAMP_SECCFGR */
 #define SEC_TAMPSEC       BIT(31)
@@ -112,6 +115,7 @@
 #define FLAG_WMASK        (FLAG_TAMP | FLAG_ITAMP)
 
 #define TAMP_OR_WMASK     BIT(0)        /* VCOREMEN */
+#define TAMP_RPCFGR_WMASK BIT(0)        /* RPCFG0 */
 
 static void stm32n6_tamp_update_irq(Stm32n6TampState *s)
 {
@@ -353,11 +357,10 @@ static void stm32n6_tamp_write_raw(void *opaque, hwaddr offset,
         s->atcr1 = v & ATCR1_WMASK;
         break;
     case STM32N6_TAMP_ATSEEDR:
-        s->atseedr = v;
+        s->atseedr = v;   /* SEED[31:0] occupies the full register */
         break;
     case STM32N6_TAMP_ATOR:
-        s->ator = v;
-        break;
+        break;            /* read-only status register */
     case STM32N6_TAMP_ATCR2:
         s->atcr2 = v & ATCR2_WMASK;
         break;
@@ -383,7 +386,7 @@ static void stm32n6_tamp_write_raw(void *opaque, hwaddr offset,
         s->orr = v & TAMP_OR_WMASK;
         break;
     case STM32N6_TAMP_RPCFGR:
-        s->rpcfgr = v;
+        s->rpcfgr = v & TAMP_RPCFGR_WMASK;
         break;
     case STM32N6_TAMP_SR:
         break;   /* read-only: flags are cleared through SCR */
@@ -464,10 +467,19 @@ static void stm32n6_tamp_reset_hold(Object *obj, ResetType type)
     stm32n6_tamp_update_irq(s);
 }
 
+static int stm32n6_tamp_post_load(void *opaque, int version_id)
+{
+    Stm32n6TampState *s = opaque;
+
+    stm32n6_tamp_update_irq(s);
+    return 0;
+}
+
 static const VMStateDescription vmstate_stm32n6_tamp = {
     .name = TYPE_STM32N6_TAMP,
     .version_id = 1,
     .minimum_version_id = 1,
+    .post_load = stm32n6_tamp_post_load,
     .fields = (const VMStateField[]) {
         VMSTATE_UINT32(cr1, Stm32n6TampState),
         VMSTATE_UINT32(cr2, Stm32n6TampState),

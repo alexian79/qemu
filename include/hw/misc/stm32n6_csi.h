@@ -137,7 +137,7 @@ OBJECT_DECLARE_SIMPLE_TYPE(Stm32n6CsiState, STM32N6_CSI)
 #define STM32N6_CSI_LINE_HEADER_SIZE 3
 
 /* Internal staging buffer for partially received records */
-#define STM32N6_CSI_STAGE_SIZE 65536
+#define STM32N6_CSI_STAGE_SIZE (STM32N6_CSI_LINE_HEADER_SIZE + 0xFFFF)
 
 struct Stm32n6CsiState {
     SysBusDevice parent_obj;

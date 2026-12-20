@@ -19,7 +19,7 @@
  *   DCR2    0x00C  device config 2    (RW, store-only)
  *   DCR3    0x010  device config 3    (RW, store-only)
  *   DCR4    0x014  device config 4    (RW, store-only)
- *   SR      0x020  status             (reads the constant TCF: transfers
+ *   SR      0x020  status             (reads the constant TCF|FTF: transfers
  *                                     complete immediately, BUSY is 0 and
  *                                     the FIFO level field reads 0; writes
  *                                     ignored)
@@ -58,7 +58,8 @@
  * register in the CMSIS struct; nothing needs to happen on a "trigger"
  * because SR is constant.
  *
- * The single "irq" output line is never asserted: SR reports only TCF, the
+ * The single "irq" output line is never asserted: SR reports only TCF|FTF, the
+
  * model deliberately raises no interrupts (TCIE cannot storm the guest).
  */
 

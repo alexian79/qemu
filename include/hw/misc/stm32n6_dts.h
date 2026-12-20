@@ -12,9 +12,10 @@
  * 0x0C0 + 0x40 * n.
  *
  * PVT common registers:
- *   PVTREG_LOCKR    0x010 RW  any non-zero write locks the device
- *                             (sticky); while locked all writes to
- *                             offsets >= 0x040 are ignored
+ *   PVTREG_LOCKR    0x010 RW  any non-zero write other than the unlock
+ *                             key 0x1ACCE551 locks the device (sticky);
+ *                             writing 0x1ACCE551 unlocks; while locked
+ *                             all writes to offsets >= 0x040 are ignored
  *   PVTLOCK_SR      0x014 RO  bit 0 SW_LOCK_STATUS, bit 1 HW_LOCK (0)
  *   PVTTMR_CR       0x020 RW  TMR_DELAY[15:0], bit 16 TMR_RUN: 1 starts
  *                             the power-up timer ((delay + 1) virtual
@@ -121,9 +122,20 @@ OBJECT_DECLARE_SIMPLE_TYPE(Stm32n6DtsState, STM32N6_DTS)
 #define STM32N6_DTS_SDATS_TIMERR 5
 #define STM32N6_DTS_SDATS_NREGS  8
 /* SDATS_CR control bits (RM0486 table 260 / programming examples) */
-#define STM32N6_DTS_TS_RUN_ONCE  0x000004U
-#define STM32N6_DTS_TS_RUN_CONT  0x000008U
-#define STM32N6_DTS_TS_AUTO      0x000100U
+#define STM32N6_DTS_TS_PD       0x000001U
+#define STM32N6_DTS_TS_RSTN     0x000002U
+#define STM32N6_DTS_TS_RUN_ONCE 0x000004U
+#define STM32N6_DTS_TS_RUN_CONT 0x000008U
+#define STM32N6_DTS_TS_CLOAD    0x000010U
+#define STM32N6_DTS_TS_AUTO     0x000100U
+#define STM32N6_DTS_TS_STOP     0x000200U
+/* Table 259 reset value; persistent bits only (strobes self-clear). */
+#define STM32N6_DTS_SDATS_CR_RESET 0x000001U
+#define STM32N6_DTS_SDATS_CR_WMASK \
+    (STM32N6_DTS_TS_PD | STM32N6_DTS_TS_RSTN | \
+     STM32N6_DTS_TS_RUN_CONT | STM32N6_DTS_TS_AUTO)
+/* SDATS_DR.TS_DONE (bit 18), set on sample, cleared by SDIF read. */
+#define STM32N6_DTS_SDATS_DR_DONE (1U << 18)
 
 /* Documented QOM properties */
 #define STM32N6_DTS_TEMP0_PROP "ts0-temp"

@@ -134,8 +134,13 @@ struct Stm32n6RtcState {
     uint32_t tstr, tsdr, tsssr;
     uint32_t shadow_tr, shadow_dr, shadow_ssr;
 
-    /* WPR unlock key state machine */
-    uint8_t wpr_state;     /* 0: expect 0xCA, 1: expect 0x53, 2: unlocked */
+    /*
+     * WPR unlock key state machines, packed into two 4-bit states:
+     * bits 3:0 initialization group (INITSEC/INITPRIV), bits 7:4
+     * calibration group (CALSEC/CALPRIV). Each state:
+     * 0: expect 0xCA, 1: expect 0x53, 2: unlocked.
+     */
+    uint8_t wpr_state;
 
     /* calendar counters (backup-domain state, kept across resets here) */
     RtcCal cal;

@@ -38,27 +38,34 @@ static void stm32n6_vrefbuf_write(void *opaque, hwaddr offset,
     uint32_t v = (uint32_t)value;
 
     switch (offset) {
-    case STM32N6_VREFBUF_CSR:
+    case STM32N6_VREFBUF_CSR: {
+        uint32_t w = v & (STM32N6_VREFBUF_CSR_ENVR |
+                          STM32N6_VREFBUF_CSR_HIZ |
+                          STM32N6_VREFBUF_CSR_VRS);
+        uint32_t mode;
+
         /* VRS may be programmed only while the buffer is disabled */
         if (s->csr & STM32N6_VREFBUF_CSR_ENVR) {
-            v = (v & ~STM32N6_VREFBUF_CSR_VRS) |
+            w = (w & ~STM32N6_VREFBUF_CSR_VRS) |
                 (s->csr & STM32N6_VREFBUF_CSR_VRS);
         }
-        /* keep VRR (sticky; hold mode keeps the last state per the RM) */
-        v = (v & ~STM32N6_VREFBUF_CSR_VRR) |
-            (s->csr & STM32N6_VREFBUF_CSR_VRR);
+        /* keep VRR (hold mode keeps the last state per the RM) */
+        w |= s->csr & STM32N6_VREFBUF_CSR_VRR;
+        mode = w & (STM32N6_VREFBUF_CSR_ENVR | STM32N6_VREFBUF_CSR_HIZ);
         /*
          * Internal voltage reference mode (ENVR=1, HIZ=0): the buffer
          * output is modelled as reaching its level immediately, so the
-         * VRR poll in HAL terminates without spinning.
+         * VRR poll in HAL terminates without spinning. Buffer-off
+         * (ENVR=0, HIZ=0) clears VRR.
          */
-        if ((v & (STM32N6_VREFBUF_CSR_ENVR |
-                  STM32N6_VREFBUF_CSR_HIZ)) ==
-            STM32N6_VREFBUF_CSR_ENVR) {
-            v |= STM32N6_VREFBUF_CSR_VRR;
+        if (mode == STM32N6_VREFBUF_CSR_ENVR) {
+            w |= STM32N6_VREFBUF_CSR_VRR;
+        } else if (mode == 0) {
+            w &= ~STM32N6_VREFBUF_CSR_VRR;
         }
-        s->csr = v;
+        s->csr = w;
         return;
+    }
     case STM32N6_VREFBUF_CCR:
         s->ccr = v & STM32N6_VREFBUF_CCR_TRIM;
         return;

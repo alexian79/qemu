@@ -12,12 +12,13 @@
  * STM32Cube HAL/LL and tinyusb start-up code runs to completion on the
  * machine:
  *
- *  - the clock-ready flags are OR'ed into every read of SR and CIFR, so
- *    every "while (!(SR & xRDY))" and "__HAL_RCC_GET_FLAG(...RDYF)" poll
- *    ends on its first iteration and no oscillator / PLL start-up can
- *    hang the guest;
- *  - the CMSIS RCC bit definitions contain no BUSY-style bits, so no
- *    poll that waits for a bit to clear can exist in this block;
+ *  - the clock-ready flags follow the matching RCC_CR enable bits in SR
+ *    and CIFR: enabling an oscillator or PLL sets its RDY flag, disabling
+ *    clears it, so both enable-start polls and disable/HAL DeInit polls
+ *    terminate; the CMSIS RCC bit definitions contain no BUSY-style
+ *    bits, so no transition state needs modelling;
+ *  - CSR and CCR are the set and clear aliases of the RCC_CR enable bits
+ *    (LSI/LSE/MSI/HSI/HSEON and PLL1..4ON);
  *  - the hardware's set / clear alias banks are honoured: CSR and CCR
  *    update the CR enable bits, STOPCSR and STOPCCR update STOPCR, and
  *    each *SR / *CR bank of the reset, enable and sleep-enable groups
@@ -251,23 +252,14 @@ enum Stm32n6RccReg {
 };
 
 /*
- * Clock-ready flags, hardwired to 1 at read time so that every HAL/LL
- * start-up poll terminates. Derived from the CMSIS mask macros:
- *
- * SR   (0x0004): RCC_SR_LSIRDY 0x1, LSERDY 0x2, MSIRDY 0x4, HSIRDY 0x8,
- *                HSERDY 0x10, PLL1..4RDY 0x100 .. 0x800.
- * CIFR (0x0128): RCC_CIFR_*RDYF, the ready interrupt flags at the same
- *                bit positions; they read as 1 too, so a poll on
- *                __HAL_RCC_GET_FLAG(RCC_FLAG_..._RDYF) ends as well.
- *                The CSS flags in CIFR stay plain RW.
+ * Clock-ready flags follow the matching RCC_CR enable bits (same bit
+ * positions: LSI/LSE/MSI/HSI/HSE at 0..4, PLL1..4 at 8..11), so a
+ * start-up poll after enabling terminates and a disable poll sees the
+ * ready bit clear.
  */
-static const uint32_t stm32n6_rcc_ready_mask[RCC_NUM_REGS] = {
-    [RCC_SR]   = 0x00000F1F,
-    [RCC_CIFR] = 0x00000F1F,
-};
 
 /* CR / CSR / CCR enable bits: LSI/LSE/MSI/HSI/HSEON, PLL1..4ON. */
-#define RCC_ON_BITS  0x000000BF
+#define RCC_ON_BITS  0x00000F1F
 /* STOPCR enable bits: MSISTOPEN, HSISTOPEN. */
 #define RCC_STOPON_BITS  0x00000003
 
@@ -366,7 +358,13 @@ static uint64_t stm32n6_rcc_read(void *opaque, hwaddr addr, unsigned size)
                       HWADDR_PRIx "\n", __func__, addr);
         return 0;
     }
-    return s->regs[reg] | stm32n6_rcc_ready_mask[reg];
+    if (reg == RCC_CICR) {
+        return 0;
+    }
+    if (reg == RCC_SR || reg == RCC_CIFR) {
+        return s->regs[reg] | (s->regs[RCC_CR] & RCC_ON_BITS);
+    }
+    return s->regs[reg];
 }
 
 static void stm32n6_rcc_write(void *opaque, hwaddr addr, uint64_t value,
@@ -380,6 +378,10 @@ static void stm32n6_rcc_write(void *opaque, hwaddr addr, uint64_t value,
     if (reg >= RCC_NUM_REGS) {
         qemu_log_mask(LOG_GUEST_ERROR, "%s: bad write at 0x%"
                       HWADDR_PRIx "\n", __func__, addr);
+        return;
+    }
+    if (reg == RCC_CICR) {
+        s->regs[RCC_CIFR] &= ~v;
         return;
     }
 

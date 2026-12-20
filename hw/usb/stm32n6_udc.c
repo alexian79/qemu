@@ -61,13 +61,27 @@
  *    GRXSTSP pops, GRXSTSR peeks. Popping the *RX/OUTRX status word is what
  *    makes that packet's payload readable through the DFIFO window, exactly
  *    like the core's FIFO pop pointer; a DFIFO read past the granted data
- *    must not steal the next packet's bytes.
+ *    must not steal the next packet's bytes. Reads through DFIFO(0) consume
+ *    FIFO payload and return that space to the FIFO, as do discards with the
+ *    status words, so a driver that has read a packet never finds the Rx
+ *    FIFO permanently full.
  *  - Each endpoint's Tx FIFO is reached through DFIFO(epnum), which is
  *    where epin_write_tx_fifo() writes (dwc2->fifo[epnum]); reads of that
  *    window drain it. DFIFO(0) is bidirectional in hardware: writes go to
  *    EP0's Tx FIFO (Tx FIFO 0), reads pop the shared Rx FIFO. A packet is
  *    only transmitted once the whole packet is in the FIFO; DTXFSTS reports
  *    the free words epin_write_tx_fifo() gates itself on.
+ *  - OUT packets are accepted only when the armed transfer can take them
+ *    and the whole packet fits the Rx FIFO (otherwise they are NAKed, not
+ *    truncated). A host transaction spanning several wire packets is split
+ *    into MPS-sized chunks, each with an OUTRX status word and one PKTCNT
+ *    count consumed; OUTDONE (and the transfer-complete interrupt) is only
+ *    pushed when the last chunk ends the transfer, either because PKTCNT
+ *    reached zero or the chunk was shorter than MPS, including a ZLP.
+ *  - EP0 OUT data is delivered to the driver one armed EP0 packet at a time
+ *    (MPS-sized chunks), with DOEPTSIZ0's XFERSIZE/PKTCNT decremented before
+ *    the corresponding OUTRX/OUTDONE status words can be popped, matching
+ *    the one-packet-per-arm scheduling of TinyUSB's control endpoint.
  *  - IN tokens are answered from the Tx FIFO as hardware would answer them,
  *    and are held back (USB_RET_ASYNC, which the DWC2 host model parks)
  *    until the driver has written the packet; periodic endpoints are NAKed
@@ -615,7 +629,7 @@ static void stm32n6_udc_rx_discard(Stm32n6UdcState *s, unsigned bytes,
     assert(bytes <= s->rx_count);
     s->rx_head = (s->rx_head + bytes) % cap;
     s->rx_count -= bytes;
-    s->rx_expected -= bytes;
+    s->rx_expected = s->rx_expected > bytes ? s->rx_expected - bytes : 0;
     s->rx_granted = s->rx_granted > bytes ? s->rx_granted - bytes : 0;
     s->rxsts_head = (s->rxsts_head + entries) % STM32N6_UDC_RXSTS_ENTRIES;
     s->rxsts_count -= entries;
@@ -644,8 +658,8 @@ static void stm32n6_udc_rx_drop_out(Stm32n6UdcState *s)
             break;
         }
         if (sts == GRXSTS_PKTSTS_OUTRX) {
-            bytes += ROUND_UP(FIELD_EX32(s->rxsts[e].word, USB_GRXSTS,
-                                         BYTCNT), 4);
+            /* payload bytes are stored contiguously, not word-padded */
+            bytes += FIELD_EX32(s->rxsts[e].word, USB_GRXSTS, BYTCNT);
         }
     }
     if (i == total) {
@@ -815,18 +829,22 @@ static void stm32n6_udc_ep_in_stall_release(Stm32n6UdcState *s, unsigned ep)
 {
     Stm32n6UdcEP *e = stm32n6_udc_ep(s, ep, EP_DIR_IN);
     USBPacket *p = e->park;
+    USBDevice *udev = stm32n6_udc_udev(s);
 
     if (!p) {
         return;
     }
     /*
-     * A stalled endpoint answers tokens with STALL *from the token path*
-     * (handle_in). Completing a transaction from inside this write
-     * callback would be dropped by the USB core (core.c refuses to
-     * complete a packet while its handler is running), so keep the
-     * transaction parked: the driver's stall-clear re-arms the endpoint
-     * and the token answers it with data or STALL normally.
+     * The guest has just set STALL on an endpoint holding an armed-but-dry
+     * IN token (parked as USB_RET_ASYNC): answer that transaction with
+     * STALL and release the park so the host channel retires instead of
+     * remaining in flight. This runs from the guest's MMIO write callback,
+     * not from inside the token handler, so completing the packet is safe
+     * here.
      */
+    e->park = NULL;
+    p->status = USB_RET_STALL;
+    usb_packet_complete(udev, p);
 }
 
 /* A host IN token that could not be answered is only deferrable on
@@ -889,31 +907,36 @@ static void stm32n6_udc_handle_in(Stm32n6UdcState *s, unsigned ep,
  */
 
 /*
- * Bytes of this host OUT packet the endpoint will accept: the driver must
- * have armed a transfer with room for it (hardware clamps the payload to the
- * armed transfer size), it must fit the shared Rx FIFO, and the status word
- * must be able to describe it. Returns 0 when the packet has to be NAKed.
+ * Check that this host OUT packet can be accepted and report the payload
+ * bytes the core takes: the driver must have armed a transfer with room
+ * for it (the payload is clamped to the armed transfer size), and the
+ * whole packet must fit the shared Rx FIFO, or the core NAKs it instead
+ * of ACKing a truncated packet. A zero-length packet is a valid armed
+ * packet (ZLP) and is accepted with zero payload bytes.
  */
-static unsigned stm32n6_udc_rx_accept_bytes(Stm32n6UdcState *s, USBPacket *p,
-                                            unsigned ep)
+static bool stm32n6_udc_rx_accept(Stm32n6UdcState *s, USBPacket *p,
+                                  unsigned ep, unsigned *pktn,
+                                  uint32_t *xfer, unsigned *bytes)
 {
-    unsigned pktn, bytes = usb_packet_size(p);
-    uint32_t xfer;
+    unsigned size = usb_packet_size(p);
 
-    if (!stm32n6_udc_ep_armed(s, ep, EP_DIR_OUT, &pktn, &xfer)) {
-        return 0;
+    if (!stm32n6_udc_ep_armed(s, ep, EP_DIR_OUT, pktn, xfer)) {
+        return false;
     }
-    bytes = MIN(bytes, (unsigned)xfer);
-    bytes = MIN(bytes, stm32n6_udc_rx_free(s));
-    return MIN(bytes, USB_RXSTS_MAX_BYTES);
+    if (size > stm32n6_udc_rx_free(s)) {
+        return false;
+    }
+    *bytes = MIN(size, (unsigned)*xfer);
+    return true;
 }
 
 static void stm32n6_udc_handle_out(Stm32n6UdcState *s, unsigned ep,
                                    USBPacket *p)
 {
     uint32_t ctl = stm32n6_udc_ep_ctl(s, ep, EP_DIR_OUT);
-    unsigned pktn, bytes, done, chunk, mps;
+    unsigned pktn, bytes, done, chunk, chunks, mps;
     uint32_t xfer;
+    bool ends;
 
     if (ctl & R_USB_DEPCTL_STALL_MASK) {
         p->status = USB_RET_STALL;
@@ -924,8 +947,7 @@ static void stm32n6_udc_handle_out(Stm32n6UdcState *s, unsigned ep,
         p->status = USB_RET_NAK;
         return;
     }
-    bytes = stm32n6_udc_rx_accept_bytes(s, p, ep);
-    if (bytes == 0) {
+    if (!stm32n6_udc_rx_accept(s, p, ep, &pktn, &xfer, &bytes)) {
         /* not armed, NAKed by the driver, or out of Rx FIFO space */
         p->status = USB_RET_NAK;
         return;
@@ -934,32 +956,45 @@ static void stm32n6_udc_handle_out(Stm32n6UdcState *s, unsigned ep,
      * The core acknowledges the packet and queues it for the driver. One
      * host transaction can carry more than one wire packet (hcd-dwc2.c
      * sends the whole transaction at once above 1536 bytes), so the accepted
-     * payload is split the way the wire would have carried it: the driver
-     * reads the Rx FIFO one max-packet-sized piece at a time, driven by the
-     * status queue entries pushed here.
+     * payload is split the way the wire would have carried it: each wire
+     * packet consumes one PKTCNT count and gets its own OUTRX status word,
+     * and the driver reads the Rx FIFO one max-packet-sized piece at a
+     * time. Only the packet that ends the transfer (count reaches zero or
+     * the last chunk is shorter than MPS, including a ZLP) gets OUTDONE,
+     * which is what raises DOEPINT.XFERCOMPL.
      */
-    stm32n6_udc_ep_armed(s, ep, EP_DIR_OUT, &pktn, &xfer);
     mps = stm32n6_udc_ep_mps(s, ep, EP_DIR_OUT);
     if (mps == 0 || mps > USB_RXSTS_MAX_BYTES) {
         mps = USB_RXSTS_MAX_BYTES;
     }
+    chunks = 0;
     done = 0;
-    for (;;) {
-        chunk = MIN(bytes - done, mps);
-        stm32n6_udc_rx_from_pkt(s, p, chunk);
-        stm32n6_udc_rx_push(s, ep, chunk, GRXSTS_PKTSTS_OUTRX,
+    chunk = 0;
+    if (bytes == 0) {
+        /* zero-length packet: one wire packet, and it ends the transfer */
+        stm32n6_udc_rx_push(s, ep, 0, GRXSTS_PKTSTS_OUTRX,
                             STM32N6_UDC_RXSTS_ACT_NONE);
-        done += chunk;
-        if (done == bytes) {
-            /* the last piece is short unless the burst filled mps */
-            break;
+        chunks = 1;
+    } else {
+        for (;;) {
+            chunk = MIN(bytes - done, mps);
+            stm32n6_udc_rx_from_pkt(s, p, chunk);
+            stm32n6_udc_rx_push(s, ep, chunk, GRXSTS_PKTSTS_OUTRX,
+                                STM32N6_UDC_RXSTS_ACT_NONE);
+            done += chunk;
+            chunks++;
+            if (done == bytes) {
+                break;
+            }
         }
     }
-    stm32n6_udc_rx_push(s, ep, chunk, GRXSTS_PKTSTS_OUTDONE,
-                        STM32N6_UDC_RXSTS_ACT_OUT_DONE);
-    stm32n6_udc_ep_set_tsiz(s, ep, EP_DIR_OUT, pktn - 1,
+    ends = chunk < mps || chunks >= pktn;
+    stm32n6_udc_ep_set_tsiz(s, ep, EP_DIR_OUT,
+                            chunks < pktn ? pktn - chunks : 0,
                             xfer > bytes ? xfer - bytes : 0);
-    if (pktn == 1 || bytes < mps) {
+    if (ends) {
+        stm32n6_udc_rx_push(s, ep, chunk, GRXSTS_PKTSTS_OUTDONE,
+                            STM32N6_UDC_RXSTS_ACT_OUT_DONE);
         stm32n6_udc_ep_raise(s, ep, EP_DIR_OUT,
                              R_USB_DEPINT_XFRC_MASK);
     }
@@ -1059,31 +1094,56 @@ static void stm32n6_udc_ep0_mirror(Stm32n6UdcState *s)
 static void stm32n6_udc_ep0_out_sync(Stm32n6UdcState *s)
 {
     USBDevice *udev = stm32n6_udc_udev(s);
-    unsigned n;
+    unsigned pktn, xfer, avail, mps, chunk;
+    uint32_t xfer32;
 
     if (!udev || (udev->setup_buf[0] & USB_DIR_IN)) {
-        return;
-    }
-    if (udev->setup_index >= (unsigned)udev->setup_len) {
         /*
-         * The data stage is over: an armed EP0 OUT at this point is the
-         * status packet of a previous (IN-type) transfer being cleaned up
-         * or a duplicate poll, never new payload. Injecting a data event
-         * here would hand the class phantom bytes for a request that is
-         * already finished and wedge its control state machine.
+         * An armed EP0 OUT on an IN-type transfer is the status packet
+         * being cleaned up or a duplicate poll, never new payload;
+         * injecting a data event would hand the class phantom bytes for a
+         * finished request and wedge its control state machine.
          */
         return;
     }
-    n = MIN((unsigned)udev->setup_index, sizeof(udev->data_buf));
-    if (n <= s->ep0_out_injected ||
-        s->rxsts_count > STM32N6_UDC_RXSTS_ENTRIES - 2 ||
-        stm32n6_udc_rx_free(s) < ROUND_UP(n - s->ep0_out_injected, 4)) {
+    if (!stm32n6_udc_ep_armed(s, 0, EP_DIR_OUT, &pktn, &xfer32)) {
+        /* no armed EP0 OUT packet: nothing to deliver yet */
         return;
     }
-    stm32n6_udc_rx_write(s, udev->data_buf + s->ep0_out_injected,
-                         n - s->ep0_out_injected);
-    s->ep0_out_injected = n;
-    stm32n6_udc_rx_push(s, 0, n, GRXSTS_PKTSTS_OUTRX,
+    xfer = xfer32;
+    avail = MIN((unsigned)udev->setup_index, sizeof(udev->data_buf));
+    if (avail <= s->ep0_out_injected) {
+        /*
+         * No unconsumed payload: the data stage is over and already
+         * delivered, or the host has not sent anything yet. This is the
+         * only case to skip; setup_index == setup_len must still deliver
+         * when bytes remain un-injected.
+         */
+        return;
+    }
+    mps = stm32n6_udc_ep_mps(s, 0, EP_DIR_OUT);
+    if (mps == 0 || mps > USB_RXSTS_MAX_BYTES) {
+        mps = USB_RXSTS_MAX_BYTES;
+    }
+    /*
+     * EP0 can only have one packet armed at a time (TinyUSB schedules one
+     * MPS-sized packet per arm, and only one packet for a <=64-byte
+     * request), so deliver one packet-sized chunk and emit one
+     * OUTRX/OUTDONE pair for it. DOEPTSIZ0 is decremented before the status
+     * words can be popped, which is what makes the driver's byte-count
+     * adjustment in RX_DATA report the bytes actually delivered.
+     */
+    chunk = MIN(avail - s->ep0_out_injected, mps);
+    chunk = MIN(chunk, (unsigned)xfer);
+    if (chunk == 0 ||
+        s->rxsts_count > STM32N6_UDC_RXSTS_ENTRIES - 2 ||
+        stm32n6_udc_rx_free(s) < ROUND_UP(chunk, 4)) {
+        return;
+    }
+    stm32n6_udc_rx_write(s, udev->data_buf + s->ep0_out_injected, chunk);
+    s->ep0_out_injected += chunk;
+    stm32n6_udc_ep_set_tsiz(s, 0, EP_DIR_OUT, pktn - 1, xfer - chunk);
+    stm32n6_udc_rx_push(s, 0, chunk, GRXSTS_PKTSTS_OUTRX,
                         STM32N6_UDC_RXSTS_ACT_NONE);
     stm32n6_udc_rx_push(s, 0, 0, GRXSTS_PKTSTS_OUTDONE,
                         STM32N6_UDC_RXSTS_ACT_OUT_DONE);
@@ -1454,11 +1514,16 @@ static uint64_t stm32n6_udc_fifo_read(void *opaque, hwaddr addr,
         }
         s->rx_word_keep = keep + size;
         if (s->rx_word_keep >= 4) {
+            unsigned consumed = MIN(s->rx_count, 4u);
+
             s->rx_word_keep = 0;
             s->rx_word_addr = ~0;
             s->rx_head = (s->rx_head + 4) % stm32n6_udc_rx_cap(s);
-            s->rx_count = s->rx_count > 4 ? s->rx_count - 4 : 0;
+            s->rx_count -= consumed;
             s->rx_granted = s->rx_granted > 4 ? s->rx_granted - 4 : 0;
+            /* a read frees the FIFO bytes it consumed */
+            s->rx_expected = s->rx_expected > consumed ?
+                             s->rx_expected - consumed : 0;
         }
         (void)take;
         return w >> (8 * keep);
@@ -1883,7 +1948,6 @@ static void stm32n6_udc_gadget_handle_control(USBDevice *udev, USBPacket *p,
             stm32n6_udc_rx_push(s, 0, 0, GRXSTS_PKTSTS_SETUPDONE,
                                 STM32N6_UDC_RXSTS_ACT_SETUP_DONE);
         }
-        s->ep0_out_injected = 0;
         if ((udev->setup_buf[0] & (USB_TYPE_MASK | USB_RECIP_MASK)) == 0 &&
             udev->setup_buf[1] == USB_REQ_SET_ADDRESS) {
             udev->addr = value;

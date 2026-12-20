@@ -235,7 +235,7 @@ static const N6StubInfo n6_stubs[] = {
     { "gpiop",       0x46023c00,  0x400 },
     { "gpioq",       0x46024000,  0x400 },
     { "reserved33",  0x46024400,  0x400 },
-    { "reserved34",  0x46026000, 0x2000 }, /* row above EXTI's slot */
+    { "reserved34",  0x46025400, 0x2c00 }, /* reserved row after EXTI */
     { "reserved35",  0x4602a000, 0x6000 },
     /* APB5 */
     { "reserved36",  0x48000000, 0x1000 },
@@ -267,7 +267,7 @@ static const N6StubInfo n6_stubs[] = {
     { "icache",      0x48035000,  0x400 },
     { "reserved45",  0x48035400,  0xc00 },
     { "eth1",        0x48036000, 0x1400 },
-    { "reserved46",  0x48037400,  0x400 },
+    { "reserved46",  0x48037400, 0x8800 },
     { "reserved47",  0x480c0400, 0x1f800 },
     { "cacheaxi",    0x480dfc00,  0x400 },
     { "npu",         0x480e0000, 0x20000 },
@@ -442,7 +442,7 @@ static const N6TimInfo n6_tims[] = {
     { "tim1",  0x42000000, 112, 4, true,  false },
     { "tim2",  0x40000000, 116, 4, false, true  },
     { "tim3",  0x40000400, 117, 4, false, false },
-    { "tim4",  0x40000800, 118, 4, false, false },
+    { "tim4",  0x40000800, 118, 4, false, true  },
     { "tim5",  0x40000c00, 119, 4, false, true  },
     { "tim6",  0x40001000, 120, 0, false, false },
     { "tim7",  0x40001400, 121, 0, false, false },
@@ -456,7 +456,7 @@ static const N6TimInfo n6_tims[] = {
     { "tim15", 0x42004000, 132, 2, false, false },
     { "tim16", 0x42004400, 133, 1, false, false },
     { "tim17", 0x42004800, 134, 1, false, false },
-    { "tim18", 0x42003c00, 135, 4, false, false },
+    { "tim18", 0x42003c00, 135, 0, false, false },
 };
 
 typedef struct N6LptimInfo {
@@ -828,13 +828,13 @@ static bool stm32n6_transport_parse(STM32N6MachineState *s,
         t->pwmt[i] = t_idx;
         t->pwmch[i] = ch;
     }
-    for (int i = 0; i < 8 && nparts > 2 + i; i++) {
-        t->pins[i] = g_strdup(parts[2 + i]);
-    }
     if (nparts > 10) {
         error_report("stm32n6: transport '%s': too many pins (max 8 after "
                      "the two timer specs)", s->transport_route);
         return false;
+    }
+    for (int i = 0; i < 8 && nparts > 2 + i; i++) {
+        t->pins[i] = g_strdup(parts[2 + i]);
     }
     return true;
 }
@@ -948,8 +948,7 @@ static DeviceState *create_dma(STM32N6MachineState *s, const char *name,
     qdev_prop_set_uint8(dev, "num-channels", N6_DMA_CHANNELS);
     sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
     sbd = SYS_BUS_DEVICE(dev);
-    sysbus_mmio_map(sbd, 0, base);
-    map_secure_alias(s, name, sysbus_mmio_get_region(sbd, 0), base);
+    map_mmio_window(s, name, sbd, base, 0x1000);
     for (int i = 0; i < N6_DMA_CHANNELS; i++) {
         qdev_connect_gpio_out_named(dev, "irq", i,
                                     qdev_get_gpio_in(DEVICE(&s->armv7m),
@@ -1036,9 +1035,7 @@ static void create_rcc(STM32N6MachineState *s)
 
     sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
     sbd = SYS_BUS_DEVICE(dev);
-    sysbus_mmio_map(sbd, 0, N6_RCC_BASE);
-    map_secure_alias(s, "stm32n6.rcc", sysbus_mmio_get_region(sbd, 0),
-                     N6_RCC_BASE);
+    map_mmio_window(s, "stm32n6.rcc", sbd, N6_RCC_BASE, 0x2000);
     qdev_connect_gpio_out_named(dev, STM32N6_RCC_IRQ_NAME, 0,
                                 qdev_get_gpio_in(DEVICE(&s->armv7m),
                                                  N6_RCC_IRQ));
@@ -1093,9 +1090,9 @@ static const struct RegBlock {
 };
 
 /*
- * EXTI replaces the old unimplemented window (its 0x1000 slot is kept,
- * CMSIS bounds are 0x46025000..0x460253ff and the rest of the slot is
- * reserved). Lines 0..15 are the configurable events and drive NVIC
+ * EXTI occupies the 0x400 RM row (0x46025000..0x460253ff); the rest of
+ * the 0x1000 bus slot is covered by the reserved34 stub. Lines 0..15
+ * are the configurable events and drive NVIC
  * 20..35 (EXTI0_IRQn..EXTI15_IRQn). The 96 "in" event inputs stay
  * unwired for now: the model consumes already-muxed events, so feeding
  * it from the GPIO/EXTICR mux is a later pass.
@@ -1107,8 +1104,7 @@ static void create_exti(STM32N6MachineState *s)
 
     sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
     sbd = SYS_BUS_DEVICE(dev);
-    map_mmio_window(s, "stm32n6.exti", sbd, N6_EXTI_BASE,
-                    STM32N6_EXTI_MMIO_SIZE);
+    map_mmio_window(s, "stm32n6.exti", sbd, N6_EXTI_BASE, 0x400);
     for (int i = 0; i < STM32N6_EXTI_NUM_IRQS; i++) {
         qdev_connect_gpio_out_named(dev, STM32N6_EXTI_IRQ_NAME, i,
                                     qdev_get_gpio_in(DEVICE(&s->armv7m),
@@ -1190,9 +1186,13 @@ static void create_usb(STM32N6MachineState *s, BusState *host_bus)
     qdev_prop_set_uint32(udc, "fifo-depth", STM32N6_UDC_FIFO_DEPTH_DEFAULT);
     sysbus_realize_and_unref(SYS_BUS_DEVICE(udc), &error_fatal);
     sbd = SYS_BUS_DEVICE(udc);
-    sysbus_mmio_map(sbd, 0, N6_USB1_BASE);
-    map_secure_alias(s, "stm32n6.usb1", sysbus_mmio_get_region(sbd, 0),
-                     N6_USB1_BASE);
+    map_mmio_window(s, "stm32n6.usb1", sbd, N6_USB1_BASE, 0x40000);
+    if (s->cdc_socket) {
+        create_unimplemented_device("stm32n6.usb2", N6_USB2_BASE, 0x40000);
+        create_unimplemented_device("stm32n6.usb2-s",
+                                    N6_USB2_BASE + STM32N6_ALIAS_OFFSET,
+                                    0x40000);
+    }
     qdev_connect_gpio_out_named(udc, STM32N6_UDC_IRQ_NAME, 0,
                                 qdev_get_gpio_in(DEVICE(&s->armv7m),
                                                  N6_USB1_IRQ));
@@ -1244,9 +1244,7 @@ static BusState *create_usb_host(STM32N6MachineState *s)
                                    OBJECT(get_system_memory()));
     sysbus_realize_and_unref(SYS_BUS_DEVICE(dwc2), &error_fatal);
     sbd = SYS_BUS_DEVICE(dwc2);
-    sysbus_mmio_map(sbd, 0, N6_USB2_BASE);
-    map_secure_alias(s, "stm32n6.usb2", sysbus_mmio_get_region(sbd, 0),
-                     N6_USB2_BASE);
+    map_mmio_window(s, "stm32n6.usb2", sbd, N6_USB2_BASE, 0x40000);
     sysbus_connect_irq(sbd, 0, qdev_get_gpio_in(DEVICE(&s->armv7m),
                                                 N6_USB2_IRQ));
     return QLIST_FIRST(&DEVICE(dwc2)->child_bus);
@@ -1260,8 +1258,7 @@ static void create_usb_phyc(STM32N6MachineState *s, const char *name,
 
     sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
     sbd = SYS_BUS_DEVICE(dev);
-    sysbus_mmio_map(sbd, 0, base);
-    map_secure_alias(s, name, sysbus_mmio_get_region(sbd, 0), base);
+    map_mmio_window(s, name, sbd, base, 0x400);
 }
 
 /*
@@ -1316,6 +1313,13 @@ static void create_adcs(STM32N6MachineState *s)
         map_secure_alias(s, "stm32n6.adc12common.sec", common,
                          N6_ADC1_BASE + 0x300);
     }
+
+    /* Reserved 0x100 hole between ADC2 and the common block. */
+    create_unimplemented_device("stm32n6.adc12gap",
+                                N6_ADC1_BASE + 0x200, 0x100);
+    create_unimplemented_device("stm32n6.adc12gap-s",
+                                N6_ADC1_BASE + 0x200 + STM32N6_ALIAS_OFFSET,
+                                0x100);
 
     /* shared ADC1_2 line: OR-aggregate both instance outputs */
     orirq = qdev_new(TYPE_OR_IRQ);
@@ -1584,6 +1588,13 @@ static void stm32n6_machine_init(MachineState *machine)
     create_dma(s, "stm32n6.hpdma1", N6_HPDMA1_BASE, N6_HPDMA1_IRQ);
     create_dma(s, "stm32n6.gpdma1", N6_GPDMA1_BASE, N6_GPDMA1_IRQ);
 
+    for (int i = 0; i < ARRAY_SIZE(n6_xspis); i++) {
+        if (s->xspi_size[i] > 256) {
+            error_report("stm32n6: xspi%d-size %u exceeds the 256 MB aperture",
+                         i + 1, s->xspi_size[i]);
+            exit(1);
+        }
+    }
     for (int i = 0; i < 3; i++) {
         ram_addr_t mb = s->xspi_size[i];
 
@@ -1692,8 +1703,15 @@ static void stm32n6_machine_init(MachineState *machine)
                          " a raw image load would be discarded", base);
             exit(1);
         }
+        if (limit > (uint64_t)INT_MAX) {
+            error_report("stm32n6: raw-image size limit exceeds int range");
+            exit(1);
+        }
         armv7m_load_kernel(s->armv7m.cpu, machine->kernel_filename,
                            base, limit);
+    } else {
+        /* Still registers the CPU reset handler when there is no kernel. */
+        armv7m_load_kernel(s->armv7m.cpu, NULL, 0, 0);
     }
 
     stm32n6_apply_gpio_inputs(s);

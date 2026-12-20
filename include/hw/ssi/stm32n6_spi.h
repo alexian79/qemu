@@ -16,7 +16,8 @@
  * semantics.
  *
  * GPIO outputs (all named, connect with qdev_connect_gpio_out_named):
- *   "irq"  1 level line, asserted while any IER-enabled SR flag is set.
+ *   "irq"  1 level line, asserted while any IER-enabled SR flag is set
+ *          and SPE=1 (SPE=0 blocks every pending request except MODF).
  *
  * DMA request lines are NOT exposed: neither the CMSIS device header nor
  * this model's DMA controller defines per-instance SPI request
@@ -107,7 +108,7 @@ struct Stm32n6SpiState {
 
     /* Internal transfer bookkeeping (hardware data counter etc.) */
     uint16_t ctsize;         /* CTSIZE: frames remaining in session */
-    uint32_t tx_pushed;      /* frames pushed into TxFIFO (TXTF) */
+    uint32_t tx_pushed;      /* frames uploaded for this TSIZE session */
     bool session;            /* a CSTART session is armed */
 };
 

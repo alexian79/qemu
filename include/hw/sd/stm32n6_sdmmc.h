@@ -34,10 +34,15 @@
  *
  * Behavioural contract (see hw/sd/stm32n6_sdmmc.c): the CPSM/DPSM/IDMA
  * complete synchronously inside the register write that starts them, so a
- * command sequence always returns the CPSM to its documented Idle state
- * (CMDSENT, or CMDREND/CCRCFAIL/CTIMEOUT) and a data transfer always ends
- * (DBCKEND/DATAEND, DHOLD, RXOVERR or DTIMEOUT). Nothing spins, polls or
- * blocks the QEMU main loop.
+ * command sequence returns the CPSM to its documented Idle state (CMDSENT,
+ * or CMDREND/CCRCFAIL/CTIMEOUT) unless the guest requested WAITPEND or
+ * WAITINT: WAITPEND keeps the command Pending until the stream transmit
+ * transfer reaches DATACOUNT = 0 (or the guest clears WAITPEND), and WAITINT
+ * waits in the CPSM Wait state until the guest clears WAITINT (host-generated
+ * response -> CMDREND). A data transfer ends with DBCKEND/DATAEND, or with
+ * DHOLD (DTHOLD holds both directions; with IDMAEN = 0 the DPSM stays active
+ * until the firmware writes FIFORST). Nothing spins, polls or blocks the
+ * QEMU main loop.
  *
  * Card backend: a real SDBus child bus named "sd-bus" (TYPE_SDMMC_BUS below)
  * is attached; any TYPE_SD_CARD / TYPE_EMMC device placed on it drives the
@@ -143,7 +148,7 @@ struct Stm32n6SdmmcState {
     bool cpsm_active;
     bool dpsm_active;
     bool busy_d0;             /* BUSYD0: card busy on SDMMC_D0 (inverted pad) */
-    bool stream;              /* DTMODE = eMMC stream: no DATAEND on count 0 */
+    bool stream;              /* DTMODE = eMMC stream: no DBCKEND per block */
     uint32_t data_count;      /* DCOUNT: remaining bytes of the transfer */
     uint32_t block_bytes;     /* decoded DBLOCKSIZE */
     uint32_t block_progress;  /* bytes of the current block, for DBCKEND */

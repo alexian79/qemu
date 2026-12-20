@@ -76,8 +76,9 @@ OBJECT_DECLARE_SIMPLE_TYPE(Stm32n6RngState, STM32N6_RNG)
 #define STM32N6_RNG_CR_CED        (1U << 5)
 #define STM32N6_RNG_CR_IE         (1U << 3)
 #define STM32N6_RNG_CR_RNGEN      (1U << 2)
+#define STM32N6_RNG_CR_CLKDIV_MASK 0x000F0000U
 /* configuration bits gated by CONDRST + CONFIGLOCK (RM: bits [29:4]) */
-#define STM32N6_RNG_CR_CONFIG_MSK 0x3FFFFFF0U
+#define STM32N6_RNG_CR_CONFIG_MSK 0x0FFFFFA0U
 
 /* SR bits */
 #define STM32N6_RNG_SR_DRDY  (1U << 0)

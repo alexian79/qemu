@@ -7,7 +7,8 @@
  * positions and reset values follow ADC_TypeDef and the ADC_*_Pos
  * macros of the ST CMSIS device header stm32n657xx.h (SVD-authoritative
  * where the RM0486 prose differs: RES and EXTSEL live in CFGR1, and
- * CFGR1 resets to 0). See the header file for the model scope.
+ * CFGR1 resets to 0x80000000 (JQDIS=1)). See the header file for the
+ * model scope.
  *
  * Conversion timing runs on QEMU_CLOCK_VIRTUAL: every conversion
  * spends a sampling phase (SMPRx bits of its channel) and a SAR phase
@@ -20,10 +21,14 @@
  * header: internal channels return fixed codes and never need the
  * startup times the datasheets attach to them; DEEPPWD only gates the
  * ADEN/ADCAL handshake (setting it with a sequence running does not
- * tear the run down); results are right-aligned to the RES-selected
- * width (the fixed internal codes are 16-bit-domain, so at 12-bit
- * RES VREFINT reads 1502 as the datasheet table implies); SWTRIG
- * belongs to the unmodelled SMPTRIG mode and never starts a conversion.
+ * tear the run down); conversion results are reduced to the RES width
+ * (the fixed internal codes are 16-bit-domain, so at 12-bit RES
+ * VREFINT reads 1502 as the datasheet table implies), then aligned by
+ * OVSS right-shift-with-rounding (oversampling only) and LSHIFT left
+ * shift; OVRMOD=0 keeps an 8-deep DR FIFO and OVRMOD=1 overwrites DR;
+ * calibration conversions return a zero-offset code plus the CALADDOS
+ * offset; SWTRIG belongs to the unmodelled SMPTRIG mode and never
+ * starts a conversion.
  */
 
 #include "qemu/osdep.h"
@@ -89,11 +94,12 @@ FIELD(ADC_CFGR1, JQDIS, 31, 1);
 
 FIELD(ADC_CFGR2, ROVSE, 0, 1);
 FIELD(ADC_CFGR2, JOVSE, 1, 1);
+FIELD(ADC_CFGR2, OVSS, 5, 4);
 FIELD(ADC_CFGR2, TROVS, 9, 1);
 FIELD(ADC_CFGR2, BULB, 13, 1);
 FIELD(ADC_CFGR2, SWTRIG, 14, 1);
 FIELD(ADC_CFGR2, SMPTRIG, 15, 1);
-FIELD(ADC_CFGR2, OSR, 16, 10);
+FIELD(ADC_CFGR2, OVSR, 16, 10);
 FIELD(ADC_CFGR2, LSHIFT, 28, 4);
 
 FIELD(ADC_CALFACT, CALFACT_S, 0, 9);
@@ -105,8 +111,13 @@ FIELD(ADC_SQR1, L, 0, 4);
 FIELD(ADC_JSQR, JL, 0, 2);
 FIELD(ADC_JSQR, JEXTEN, 7, 2);
 
-FIELD(ADC_OFCFGR, OFFSET, 0, 23);
+FIELD(ADC_OFCFGR, POSOFF, 24, 1);
+FIELD(ADC_OFCFGR, USAT, 25, 1);
+FIELD(ADC_OFCFGR, SSAT, 26, 1);
 FIELD(ADC_OFCFGR, OFFSET_CH, 27, 5);
+
+FIELD(ADC_OFR, OFFSET, 0, 22);
+FIELD(ADC_GCOMP, GCOMP, 31, 1);
 
 FIELD(ADC_OR, OP2, 2, 1);
 
@@ -137,6 +148,7 @@ FIELD(ADC_CCR, VBATEN, 24, 1);
 #define ADC_F_BULB       BIT(12)
 #define ADC_F_OFCFGR     BIT(13)
 #define ADC_F_SWTRIG     BIT(14)
+#define ADC_F_GCOMP      BIT(15)
 
 /* internal channel fixed codes (16-bit domain at the mux output) */
 #define CH_VREFINT_CODE  24046  /* ADC1 ch17: VREFINT = 1210 mV */
@@ -146,27 +158,24 @@ FIELD(ADC_CCR, VBATEN, 24, 1);
 
 /* ADEN -> ADRDY delay */
 #define ADC_STARTUP_NS   (1 * SCALE_US)
-/* result reported by a conversion during calibration mode */
-#define ADC_CAL_MEASURE  5
+/*
+ * Calibration-mode conversion codes: the zero-offset base is 0 for
+ * single-ended and 0x7FF for differential calibration; CALADDOS adds
+ * the analog positive offset of about 256 (RM0486 32.4.8).
+ */
+#define ADC_CAL_ZERO_S   0
+#define ADC_CAL_ZERO_D   0x7ff
+#define ADC_CAL_ADDOS    256
 
 /* SAR conversion length in half-ADC-cycles, per RES code */
-static const uint32_t adc_sar_halfcycles[4] = { 27, 23, 19, 15 };
+static const uint32_t adc_sar_halfcycles[4] = { 27, 23, 17, 13 };
 /* RES code -> result width in bits */
 static const uint8_t adc_res_bits[4] = { 12, 10, 8, 6 };
 /* SMPx code -> sampling time in half-ADC-cycles */
 static const uint32_t adc_smp_halfcycles[8] = {
-    3, 5, 13, 23, 47, 95, 493, 2999,
+    3, 5, 13, 23, 47, 93, 493, 2999,
 };
 
-/*
- * One analog input line: the handler needs both the device and the
- * channel, and the GPIO core passes exactly one opaque pointer.
- * The line records live for the lifetime of the device.
- */
-typedef struct AdcAinLine {
-    Stm32n6AdcState *s;
-    uint8_t channel;
-} AdcAinLine;
 
 static void stm32n6_adc_update_irq(Stm32n6AdcState *s)
 {
@@ -254,15 +263,28 @@ static uint32_t stm32n6_adc_smp(const Stm32n6AdcState *s, uint8_t ch)
 }
 
 /*
- * SQk field: every SQR register packs its entries at a 6-bit stride
- * starting at bit 6 (in SQR1 the L field owns bits 3:0), so entry k
- * lives at bit 6 * (((k - 1) % 4) + 1) of register (k - 1) / 4.
+ * SQk fields (stm32n657xx.h ADC_SQRy_SQk_Pos): SQR1 holds SQ1..SQ4 at
+ * bit 6*(i+1) after the L field in bits 3:0; SQR2/SQR3/SQR4 each start
+ * at bit 0 with a 6-bit stride (SQR2: SQ5..SQ9, SQR3: SQ10..SQ14,
+ * SQR4: SQ15..SQ16).
  */
 static uint8_t stm32n6_adc_sq(const Stm32n6AdcState *s, unsigned k)
 {
     const uint32_t words[4] = { s->sqr1, s->sqr2, s->sqr3, s->sqr4 };
+    unsigned i = k - 1;
+    unsigned reg;
+    unsigned shift;
 
-    return (words[(k - 1) / 4] >> (6 * (((k - 1) % 4) + 1))) & 0x1f;
+    if (i < 4) {
+        reg = 0;
+        shift = 6 * (i + 1);
+    } else {
+        unsigned j = i - 4;
+
+        reg = 1 + j / 5;
+        shift = 6 * (j % 5);
+    }
+    return (words[reg] >> shift) & 0x1f;
 }
 
 /* snapshot reg_len = L+1 sequence entries from SQR1..SQR4 */
@@ -308,60 +330,103 @@ static void stm32n6_adc_stop_regular(Stm32n6AdcState *s)
 }
 
 /*
- * Result placement into DR: an unread previous result (EOC still set)
- * raises OVR, keeping or replacing the old value per OVRMOD.
+ * Result placement into DR. With OVRMOD=0 DR is an 8-level FIFO: a new
+ * result is appended while there is room, and an overrun (OVR) discards
+ * it once the FIFO is full. With OVRMOD=1 the FIFO is disabled and the
+ * latest result overwrites DR, raising OVR when the previous data was
+ * still unread (EOC set).
  */
 static void stm32n6_adc_store_result(Stm32n6AdcState *s, uint32_t result)
 {
-    if (s->isr & R_ADC_ISR_EOC_MASK) {
-        stm32n6_adc_set_flags(s, R_ADC_ISR_OVR_MASK);
-        if (!FIELD_EX32(s->cfgr1, ADC_CFGR1, OVRMOD)) {
-            return;
+    unsigned tail;
+
+    if (FIELD_EX32(s->cfgr1, ADC_CFGR1, OVRMOD)) {
+        if (s->isr & R_ADC_ISR_EOC_MASK) {
+            stm32n6_adc_set_flags(s, R_ADC_ISR_OVR_MASK);
         }
+        s->dr = result;
+        s->dr_fifo_head = 0;
+        s->dr_fifo_count = 0;
+        stm32n6_adc_set_flags(s, R_ADC_ISR_EOC_MASK);
+        return;
     }
-    s->dr = result;
+
+    if (s->dr_fifo_count >= STM32N6_ADC_DR_FIFO_DEPTH) {
+        stm32n6_adc_set_flags(s, R_ADC_ISR_OVR_MASK);
+        return;
+    }
+    tail = (s->dr_fifo_head + s->dr_fifo_count) %
+           STM32N6_ADC_DR_FIFO_DEPTH;
+    s->dr_fifo[tail] = result;
+    s->dr_fifo_count++;
+    if (s->dr_fifo_count == 1) {
+        s->dr = result;
+    }
     stm32n6_adc_set_flags(s, R_ADC_ISR_EOC_MASK);
 }
 
-/* oversampled result: accumulated sum scaled by LSHIFT, DR-domain */
+/*
+ * Oversampled result: the accumulator holds up to 22 bits of RES-width
+ * sums. OVSS right-shifts it with nearest rounding (OVSS=0 leaves it
+ * untouched) and LSHIFT then left-shifts the final result.
+ */
 static uint32_t stm32n6_adc_ovs_result(const Stm32n6AdcState *s)
 {
+    uint32_t ovss = FIELD_EX32(s->cfgr2, ADC_CFGR2, OVSS);
     uint32_t lshift = FIELD_EX32(s->cfgr2, ADC_CFGR2, LSHIFT);
+    uint32_t sum = s->ovs_acc;
 
-    return (lshift >= 32 ? 0 : s->ovs_acc >> lshift) & UINT16_MAX;
+    if (ovss) {
+        sum = (sum + (1u << (ovss - 1))) >> ovss;
+    }
+    return sum << lshift;
 }
 
 /*
  * The SAR phase of entry reg_idx completed. In calibration mode the
- * converted value is the measured zero offset, reported as a small
- * nonzero constant so the software averaging loop makes progress.
+ * converted value is the measured zero offset: differential calibration
+ * is centred on 0x7FF, single-ended on 0, and CALADDOS adds the analog
+ * positive offset of about 256 so the RM0486 software procedure
+ * converges.
  */
 static void stm32n6_adc_convert_done(Stm32n6AdcState *s)
 {
-    uint8_t calibrating = s->cr & R_ADC_CR_ADCAL_MASK;
-    uint8_t res_shift = calibrating ? 0 :
-        16 - adc_res_bits[FIELD_EX32(s->cfgr1, ADC_CFGR1, RES)];
-    uint32_t sample = calibrating ? ADC_CAL_MEASURE :
-                      stm32n6_adc_mux(s, s->reg_sq[s->reg_idx]);
+    bool calibrating = s->cr & R_ADC_CR_ADCAL_MASK;
+    uint32_t result;
 
-    if (FIELD_EX32(s->cfgr2, ADC_CFGR2, ROVSE)) {
-        uint32_t osr = FIELD_EX32(s->cfgr2, ADC_CFGR2, OSR) +
-                       (FIELD_EX32(s->cfgr2, ADC_CFGR2, JOVSE) ? 0 : 1);
+    if (calibrating) {
+        bool dif = FIELD_EX32(s->cr, ADC_CR, ADCALDIF);
+        bool addos = FIELD_EX32(s->calfact, ADC_CALFACT, CALADDOS);
 
-        if (s->ovs_left == 0) {
-            s->ovs_acc = sample;
-            s->ovs_left = osr - 1;
+        result = (dif ? ADC_CAL_ZERO_D : ADC_CAL_ZERO_S) +
+                 (addos ? ADC_CAL_ADDOS : 0);
+        stm32n6_adc_store_result(s, result);
+    } else {
+        uint8_t res_shift = 16 - adc_res_bits[FIELD_EX32(s->cfgr1,
+                                                         ADC_CFGR1, RES)];
+        uint32_t sample = stm32n6_adc_mux(s, s->reg_sq[s->reg_idx]) >>
+                          res_shift;
+
+        if (FIELD_EX32(s->cfgr2, ADC_CFGR2, ROVSE)) {
+            uint32_t osr = FIELD_EX32(s->cfgr2, ADC_CFGR2, OVSR) + 1;
+
+            if (s->ovs_left == 0) {
+                s->ovs_acc = sample;
+                s->ovs_left = (uint16_t)(osr - 1);
+            } else {
+                s->ovs_acc += sample;
+                s->ovs_left--;
+            }
+            if (s->ovs_left > 0) {
+                stm32n6_adc_start_sample(s);
+                return;
+            }
+            result = stm32n6_adc_ovs_result(s);
         } else {
-            s->ovs_acc += sample;
-            s->ovs_left--;
+            result = sample << FIELD_EX32(s->cfgr2, ADC_CFGR2, LSHIFT);
         }
-        if (s->ovs_left > 0) {
-            stm32n6_adc_start_sample(s);
-            return;
-        }
-        sample = stm32n6_adc_ovs_result(s);
+        stm32n6_adc_store_result(s, result);
     }
-    stm32n6_adc_store_result(s, sample >> res_shift);
 
     s->reg_idx++;
     s->ovs_left = 0;
@@ -377,9 +442,18 @@ static void stm32n6_adc_convert_done(Stm32n6AdcState *s)
         return;
     }
     s->reg_active = false;
-    s->reg_armed = false;
     timer_del(s->conv_timer);
-    s->cr &= ~R_ADC_CR_ADSTART_MASK;
+    /*
+     * RM0486 32.4.17: in single hardware-trigger mode ADSTART is not
+     * deasserted at EOS; only software-trigger single mode clears it
+     * (ADSTP clears both paths in stm32n6_adc_stop_regular()).
+     */
+    if (FIELD_EX32(s->cfgr1, ADC_CFGR1, EXTEN) == 0) {
+        s->reg_armed = false;
+        s->cr &= ~R_ADC_CR_ADSTART_MASK;
+    } else {
+        s->reg_armed = true;
+    }
 }
 
 static void stm32n6_adc_conv_tick(void *opaque)
@@ -436,6 +510,9 @@ static void stm32n6_adc_fire_regular(Stm32n6AdcState *s)
     if (stm32n6_adc_ccr(s) & R_ADC_CCR_DUAL_MASK) {
         stm32n6_adc_unimp(s, ADC_F_DUAL);
     }
+    if (FIELD_EX32(s->gcomp, ADC_GCOMP, GCOMP)) {
+        stm32n6_adc_unimp(s, ADC_F_GCOMP);
+    }
 
     switch (FIELD_EX32(s->cfgr1, ADC_CFGR1, EXTEN)) {
     case 0:
@@ -445,6 +522,7 @@ static void stm32n6_adc_fire_regular(Stm32n6AdcState *s)
     case 2:
     case 3:
         s->reg_armed = true;
+        s->cr |= R_ADC_CR_ADSTART_MASK;
         break;
     default:
         g_assert_not_reached();
@@ -457,9 +535,10 @@ static void stm32n6_adc_run_injected(Stm32n6AdcState *s)
     uint8_t jlen = FIELD_EX32(s->jsqr, ADC_JSQR, JL) + 1;
     uint8_t res_shift = 16 - adc_res_bits[FIELD_EX32(s->cfgr1, ADC_CFGR1,
                                                       RES)];
+    uint32_t jexten = FIELD_EX32(s->jsqr, ADC_JSQR, JEXTEN);
     int i;
 
-    if (FIELD_EX32(s->jsqr, ADC_JSQR, JEXTEN)) {
+    if (jexten) {
         stm32n6_adc_unimp(s, ADC_F_JEXTEN);
     }
     if (FIELD_EX32(s->cfgr2, ADC_CFGR2, JOVSE)) {
@@ -474,6 +553,10 @@ static void stm32n6_adc_run_injected(Stm32n6AdcState *s)
     if (FIELD_EX32(s->cfgr1, ADC_CFGR1, JQDIS)) {
         stm32n6_adc_unimp(s, ADC_F_JQ);
     }
+    if (FIELD_EX32(s->gcomp, ADC_GCOMP, GCOMP)) {
+        stm32n6_adc_unimp(s, ADC_F_GCOMP);
+    }
+    s->cr |= R_ADC_CR_JADSTART_MASK;
     for (i = 0; i < jlen; i++) {
         uint8_t sq = (s->jsqr >> (9 + i * 6)) & 0x1f;
 
@@ -481,14 +564,19 @@ static void stm32n6_adc_run_injected(Stm32n6AdcState *s)
         stm32n6_adc_set_flags(s, R_ADC_ISR_JEOC_MASK);
     }
     stm32n6_adc_set_flags(s, R_ADC_ISR_JEOS_MASK);
+    /* RM0486 32.4.17: software injected trigger self-clears JADSTART */
+    if (!jexten) {
+        s->cr &= ~R_ADC_CR_JADSTART_MASK;
+    }
 }
 
 /*
  * CR write: ADCEN/ADCAL requests, start/stop commands and the mode
  * bits. ADCAL is calibration mode held until cleared (RM0486 32.4.8);
- * ADSTART self-clears at end of sequence, EXTEN=00 starts instantly.
- * ADSTP and JADSTP have priority over the start requests in the same
- * word.
+ * ADSTART self-clears at end of software-triggered single sequence,
+ * EXTEN=00 starts instantly. ADSTP and JADSTP have priority over the
+ * start requests in the same word. The rs request bits (ADEN, ADSTART,
+ * JADSTART) are stored only by their accepted branches.
  */
 static void stm32n6_adc_write_cr(Stm32n6AdcState *s, uint32_t v)
 {
@@ -498,7 +586,8 @@ static void stm32n6_adc_write_cr(Stm32n6AdcState *s, uint32_t v)
         stm32n6_adc_stop_regular(s);
     }
     if (v & R_ADC_CR_JADSTP_MASK) {
-        /* injected runs complete instantly: nothing to discard */
+        /* injected runs complete instantly: discard the start request */
+        s->cr &= ~R_ADC_CR_JADSTART_MASK;
     }
     if (v & R_ADC_CR_ADCAL_MASK) {
         /*
@@ -568,15 +657,15 @@ static void stm32n6_adc_write_cr(Stm32n6AdcState *s, uint32_t v)
 
     /*
      * Access properties (RM0486 CR table): ADEN/ADSTART/JADSTART are
-     * "rs", a write of 0 does not clear them. ADCAL follows the
+     * "rs", so a write of 0 does not clear them; the accepted branches
+     * above are the only places a request bit becomes set, so rejected
+     * or overridden requests are never stored. ADCAL follows the
      * 32.4.8 software procedure: an explicit write without ADCAL
      * clears it unless a conversion is running. DEEPPWD and ADCALDIF
      * are read-write only from the fully disabled state (the write
      * keeps their old value otherwise); entering deep power-down
      * drops the request bits with the power domain.
      */
-    s->cr |= v & (R_ADC_CR_ADEN_MASK | R_ADC_CR_ADSTART_MASK |
-                  R_ADC_CR_JADSTART_MASK);
     if (!(v & (R_ADC_CR_ADCAL_MASK | R_ADC_CR_ADSTART_MASK |
                R_ADC_CR_JADSTART_MASK)) && !s->reg_active) {
         s->cr &= ~R_ADC_CR_ADCAL_MASK;
@@ -680,10 +769,27 @@ static uint64_t stm32n6_adc_read(void *opaque, hwaddr addr, unsigned size)
         return s->sqr3;
     case STM32N6_ADC_SQR4:
         return s->sqr4;
-    case STM32N6_ADC_DR:
-        /* reading DR clears EOC (RM0486 32.4.23) */
+    case STM32N6_ADC_DR: {
+        uint32_t result = s->dr;
+
+        /*
+         * RM0486 32.4.23: reading DR clears EOC, and EOC is raised
+         * again while the OVRMOD=0 FIFO is not emptied.
+         */
+        if (s->dr_fifo_count > 0) {
+            s->dr_fifo_head = (s->dr_fifo_head + 1) %
+                              STM32N6_ADC_DR_FIFO_DEPTH;
+            s->dr_fifo_count--;
+            if (s->dr_fifo_count > 0) {
+                s->dr = s->dr_fifo[s->dr_fifo_head];
+            }
+        }
         stm32n6_adc_clear_flags(s, R_ADC_ISR_EOC_MASK);
-        return s->dr;
+        if (s->dr_fifo_count > 0) {
+            stm32n6_adc_set_flags(s, R_ADC_ISR_EOC_MASK);
+        }
+        return result;
+    }
     case STM32N6_ADC_JSQR:
         return s->jsqr;
     case STM32N6_ADC_OFCFGR1:
@@ -705,12 +811,17 @@ static uint64_t stm32n6_adc_read(void *opaque, hwaddr addr, unsigned size)
     case STM32N6_ADC_GCOMP:
         return s->gcomp;
     case STM32N6_ADC_JDR1:
+        /* reading a JDR clears JEOC (RM0486 32.4.23) */
+        stm32n6_adc_clear_flags(s, R_ADC_ISR_JEOC_MASK);
         return s->jdr[0];
     case STM32N6_ADC_JDR1 + 4:
+        stm32n6_adc_clear_flags(s, R_ADC_ISR_JEOC_MASK);
         return s->jdr[1];
     case STM32N6_ADC_JDR1 + 8:
+        stm32n6_adc_clear_flags(s, R_ADC_ISR_JEOC_MASK);
         return s->jdr[2];
     case STM32N6_ADC_JDR4:
+        stm32n6_adc_clear_flags(s, R_ADC_ISR_JEOC_MASK);
         return s->jdr[3];
     case STM32N6_ADC_AWD2CR:
         return s->awd2cr;
@@ -771,6 +882,13 @@ static void stm32n6_adc_common_write(Stm32n6AdcState *s, hwaddr addr,
     stm32n6_adc_update_irq(s);
 }
 
+static void stm32n6_adc_note_ofr(Stm32n6AdcState *s, uint32_t v)
+{
+    if (FIELD_EX32(v, ADC_OFR, OFFSET)) {
+        stm32n6_adc_unimp(s, ADC_F_OFCFGR);
+    }
+}
+
 static void stm32n6_adc_write_ofcfgr(Stm32n6AdcState *s, hwaddr addr,
                                      uint32_t v)
 {
@@ -790,8 +908,10 @@ static void stm32n6_adc_write_ofcfgr(Stm32n6AdcState *s, hwaddr addr,
         s->ofcfgr4 = v;
         break;
     }
-    if (FIELD_EX32(v, ADC_OFCFGR, OFFSET) ||
-        FIELD_EX32(v, ADC_OFCFGR, OFFSET_CH)) {
+    if (FIELD_EX32(v, ADC_OFCFGR, OFFSET_CH) ||
+        FIELD_EX32(v, ADC_OFCFGR, POSOFF) ||
+        FIELD_EX32(v, ADC_OFCFGR, USAT) ||
+        FIELD_EX32(v, ADC_OFCFGR, SSAT)) {
         stm32n6_adc_unimp(s, ADC_F_OFCFGR);
     }
 }
@@ -848,6 +968,9 @@ static void stm32n6_adc_write(void *opaque, hwaddr addr, uint64_t value,
     case STM32N6_ADC_DR:
         /* DMNGT != 0 (DMA) is not modelled; DR is plain storage */
         s->dr = v;
+        if (s->dr_fifo_count > 0) {
+            s->dr_fifo[s->dr_fifo_head] = v;
+        }
         break;
     case STM32N6_ADC_JSQR:
         s->jsqr = v;
@@ -860,18 +983,25 @@ static void stm32n6_adc_write(void *opaque, hwaddr addr, uint64_t value,
         break;
     case STM32N6_ADC_OFR1:
         s->ofr1 = v;
+        stm32n6_adc_note_ofr(s, v);
         break;
     case STM32N6_ADC_OFR1 + 4:
         s->ofr2 = v;
+        stm32n6_adc_note_ofr(s, v);
         break;
     case STM32N6_ADC_OFR1 + 8:
         s->ofr3 = v;
+        stm32n6_adc_note_ofr(s, v);
         break;
     case STM32N6_ADC_OFR4:
         s->ofr4 = v;
+        stm32n6_adc_note_ofr(s, v);
         break;
     case STM32N6_ADC_GCOMP:
         s->gcomp = v;
+        if (FIELD_EX32(v, ADC_GCOMP, GCOMP)) {
+            stm32n6_adc_unimp(s, ADC_F_GCOMP);
+        }
         break;
     case STM32N6_ADC_JDR1:
     case STM32N6_ADC_JDR1 + 4:
@@ -1013,7 +1143,7 @@ static void stm32n6_adc_reset(DeviceState *dev)
     s->isr = 0;
     s->ier = 0;
     s->cr = R_ADC_CR_DEEPPWD_MASK;
-    s->cfgr1 = 0;
+    s->cfgr1 = R_ADC_CFGR1_JQDIS_MASK;
     s->cfgr2 = 0;
     s->smpr1 = 0;
     s->smpr2 = 0;
@@ -1023,6 +1153,9 @@ static void stm32n6_adc_reset(DeviceState *dev)
     s->sqr3 = 0;
     s->sqr4 = 0;
     s->dr = 0;
+    memset(s->dr_fifo, 0, sizeof(s->dr_fifo));
+    s->dr_fifo_head = 0;
+    s->dr_fifo_count = 0;
     s->jsqr = 0;
     s->ofcfgr1 = 0;
     s->ofcfgr2 = 0;
@@ -1050,10 +1183,9 @@ static void stm32n6_adc_reset(DeviceState *dev)
     s->or_ = 0;
     s->ccr = 0;
 
-    memset(s->ain, 0, sizeof(s->ain));
+    /* externally driven GPIO input state (ain, exttrg_level) survives reset */
     s->reg_active = false;
     s->reg_armed = false;
-    s->exttrg_level = false;
     s->reg_phase = 0;
     s->reg_idx = 0;
     s->reg_len = 0;
@@ -1069,8 +1201,8 @@ static const Property stm32n6_adc_properties[] = {
 
 static const VMStateDescription vmstate_stm32n6_adc = {
     .name = "stm32n6-adc",
-    .version_id = 1,
-    .minimum_version_id = 1,
+    .version_id = 2,
+    .minimum_version_id = 2,
     .fields = (const VMStateField[]) {
         VMSTATE_UINT32(isr, Stm32n6AdcState),
         VMSTATE_UINT32(ier, Stm32n6AdcState),
@@ -1085,6 +1217,10 @@ static const VMStateDescription vmstate_stm32n6_adc = {
         VMSTATE_UINT32(sqr3, Stm32n6AdcState),
         VMSTATE_UINT32(sqr4, Stm32n6AdcState),
         VMSTATE_UINT32(dr, Stm32n6AdcState),
+        VMSTATE_UINT32_ARRAY(dr_fifo, Stm32n6AdcState,
+                             STM32N6_ADC_DR_FIFO_DEPTH),
+        VMSTATE_UINT8(dr_fifo_head, Stm32n6AdcState),
+        VMSTATE_UINT8(dr_fifo_count, Stm32n6AdcState),
         VMSTATE_UINT32(jsqr, Stm32n6AdcState),
         VMSTATE_UINT32(ofcfgr1, Stm32n6AdcState),
         VMSTATE_UINT32(ofcfgr2, Stm32n6AdcState),
@@ -1117,7 +1253,7 @@ static const VMStateDescription vmstate_stm32n6_adc = {
         VMSTATE_UINT8(reg_len, Stm32n6AdcState),
         VMSTATE_UINT8_ARRAY(reg_sq, Stm32n6AdcState, 16),
         VMSTATE_UINT32(ovs_acc, Stm32n6AdcState),
-        VMSTATE_UINT8(ovs_left, Stm32n6AdcState),
+        VMSTATE_UINT16(ovs_left, Stm32n6AdcState),
         VMSTATE_UINT32(logged_unimp, Stm32n6AdcState),
         VMSTATE_TIMER_PTR(enable_timer, Stm32n6AdcState),
         VMSTATE_TIMER_PTR(conv_timer, Stm32n6AdcState),
@@ -1142,6 +1278,7 @@ static void stm32n6_adc_init(Object *obj)
 
         line->s = s;
         line->channel = i;
+        s->ain_lines[i] = line;
         qdev_init_gpio_in_named_with_opaque(dev, adc_ain_cb, line, n, 1);
     }
     qdev_init_gpio_in_named(dev, stm32n6_adc_exttrg_cb, "exttrg", 1);
@@ -1165,6 +1302,25 @@ static void stm32n6_adc_realize(DeviceState *dev, Error **errp)
                                  stm32n6_adc_conv_tick, s);
 }
 
+static void stm32n6_adc_finalize(Object *obj)
+{
+    Stm32n6AdcState *s = STM32N6_ADC(obj);
+    int i;
+
+    if (s->enable_timer) {
+        timer_del(s->enable_timer);
+        timer_free(s->enable_timer);
+    }
+    if (s->conv_timer) {
+        timer_del(s->conv_timer);
+        timer_free(s->conv_timer);
+    }
+    for (i = 0; i < STM32N6_ADC_AIN_COUNT; i++) {
+        g_free(s->ain_lines[i]);
+        s->ain_lines[i] = NULL;
+    }
+}
+
 static void stm32n6_adc_class_init(ObjectClass *klass, const void *data)
 {
     DeviceClass *dc = DEVICE_CLASS(klass);
@@ -1182,6 +1338,7 @@ static const TypeInfo stm32n6_adc_types[] = {
         .parent        = TYPE_SYS_BUS_DEVICE,
         .instance_size = sizeof(Stm32n6AdcState),
         .instance_init = stm32n6_adc_init,
+        .instance_finalize = stm32n6_adc_finalize,
         .class_init    = stm32n6_adc_class_init,
     },
 };

@@ -21,12 +21,16 @@
  *    are configuration storage only).
  *  - Master mode: setting CSTART (or writing TXDR / reading RXDR while
  *    CSTART is set) shifts as many frames as the FIFOs and the TSIZE
- *    hardware counter allow, then stops. Nothing can spin: TX stops on
- *    an empty TxFIFO (TXP/TXC tell the guest), RX stops on a full
- *    RxFIFO (OVR raised, or SUSP when MASRX is set, resuming when the
- *    guest reads RXDR); TSIZE completion raises EOT (and TXC), clears
- *    CSTART, and makes RXP report any residual packet so a polling
- *    driver terminates.
+ *    hardware counter allow, then stops. TSIZE is sampled at every
+ *    CSTART (zero arms an endless transfer) and redundant TXDR writes
+ *    beyond TSIZE are discarded. Nothing can spin: TX stops on an empty
+ *    TxFIFO (TXP tells the guest; TXC mirrors EOT for TSIZE>0 and is
+ *    set/cleared on bus activity for TSIZE=0), RX stops on a full
+ *    RxFIFO (OVR raised, or SUSP when MASRX is set; SUSP freezes the
+ *    engine until software clears it via SUSPC, after which draining
+ *    the RxFIFO lets the pump continue). TSIZE completion raises EOT
+ *    (and TXC), clears CSTART, and makes RXP report any residual packet
+ *    so a polling driver terminates.
  *  - Slave mode: QEMU SSI has no external clock source, so the engine
  *    never runs in slave mode. The FIFOs still stage TXDR/RXDR
  *    accesses and the occupancy/error flags behave as documented, but
@@ -36,11 +40,14 @@
  *    by the engine; TX-only never raises OVR, RX-only never raises UDR
  *    (RM0486 67.4.14).
  *  - 4..32-bit frames (DSIZE), per-instance caps (SPI4/5: 8-byte FIFOs,
- *    16-bit frames, FTHLV[3:2] ignored), FIFO thresholds (FTHLV),
- *    TXP/RXP/DXP/RXWNE/RXPLVL/CTSIZE occupancy semantics, TSIZE/CTSIZE
- *    hardware counter, TXTF, TXC, EOT, SUSP/CSUSP, OVR, the sticky-flag
- *    + IFCR-clear discipline, the SPE write-protection of
- *    CFG1/CFG2/CRCPOLY/UDRDR/IOLOCK and the FIFO flush on disable.
+ *    16-bit frames; TSIZE[15:10], CTSIZE, FTHLV[3:2], CRCPOLY/TXCRC/
+ *    RXCRC/UDRDR[31:16] and I2SCFGR masked per RM0486 table 657),
+ *    FIFO thresholds (FTHLV), TXP/RXP/DXP/RXWNE/RXPLVL/CTSIZE
+ *    occupancy semantics, TSIZE/CTSIZE hardware counter, TXTF, TXC,
+ *    EOT, SUSP/CSUSP, OVR, the sticky-flag + IFCR-clear discipline, the
+ *    SPE write-protection of CFG1/CFG2/CRCPOLY/UDRDR, IOLOCK/CSTART rs
+ *    semantics, the FIFO flush on disable and SPE=0 IRQ blocking
+ *    (MODF excepted).
  *  - Data packing: TXDR/RXDR accesses carry floor(access / frame)
  *    frames, lowest byte/halfword first, per RM0486 67.4.12; accesses
  *    narrower than the frame size are accepted (truncated frame)
@@ -186,6 +193,41 @@ static bool spi_limited(Stm32n6SpiState *s)
     return s->instance == 4 || s->instance == 5;
 }
 
+/*
+ * Per-instance register field masks (RM0486 CR2/SR/CFG1/CRCPOLY/UDRDR
+ * notes): the limited instances reserve TSIZE[15:10], CTSIZE, FTHLV[3:2],
+ * DSIZE[4], CRCSIZE[4] and the upper halves of the CRC/UDRDR registers,
+ * and have no I2S configuration register.
+ */
+static uint32_t spi_tsize_mask(Stm32n6SpiState *s)
+{
+    return spi_limited(s) ? 0x03ffU : 0xffffU;
+}
+
+#define SPI_CFG1_VALID_MASK 0xF05FC3FFU
+static uint32_t spi_cfg1_mask(Stm32n6SpiState *s)
+{
+    uint32_t mask = SPI_CFG1_VALID_MASK;
+
+    if (spi_limited(s)) {
+        /* DSIZE[4], FTHLV[3:2] and CRCSIZE[4] are reserved */
+        mask &= ~(0x00000010U | 0x00000180U | 0x00100000U);
+    }
+    return mask;
+}
+
+static uint32_t spi_cfg1_fixed(Stm32n6SpiState *s)
+{
+    /* DSIZE[2:0] and CRCSIZE[2:0] are fixed to 1 on limited instances */
+    return spi_limited(s) ? (0x00000007U | 0x00070000U) : 0;
+}
+
+static uint32_t spi_wide_mask(Stm32n6SpiState *s)
+{
+    /* CRCPOLY, TXCRC, RXCRC and UDRDR bits 31:16 on limited instances */
+    return spi_limited(s) ? 0x0000FFFFU : 0xFFFFFFFFU;
+}
+
 static unsigned spi_fifo_capacity(Stm32n6SpiState *s)
 {
     return spi_limited(s) ? 8 : 16;
@@ -302,7 +344,9 @@ static uint32_t spi_calc_sr(Stm32n6SpiState *s)
     if (s->rx_bytes < 4 && spi_frame_bytes(s) <= 2) {
         sr |= FIELD_DP32(sr, SR, RXPLVL, MIN(s->rx_count, 3));
     }
-    sr |= FIELD_DP32(sr, SR, CTSIZE, s->session ? s->ctsize : 0);
+    if (!spi_limited(s)) {
+        sr |= FIELD_DP32(sr, SR, CTSIZE, s->session ? s->ctsize : 0);
+    }
     return sr;
 }
 
@@ -320,8 +364,9 @@ static void stm32n6_spi_pump(Stm32n6SpiState *s)
     bool tx_en, rx_en;
 
     if (!(s->cr1 & R_CR1_SPE_MASK) || !(s->cr1 & R_CR1_CSTART_MASK) ||
-        !(s->cfg2 & R_CFG2_MASTER_MASK)) {
-        /* slave mode: no external SCK is modelled, engine idle */
+        !(s->cfg2 & R_CFG2_MASTER_MASK) ||
+        (s->sr & R_SR_SUSP_MASK)) {
+        /* disabled, idle, slave mode, or suspended: engine idle */
         stm32n6_spi_update(s);
         return;
     }
@@ -368,10 +413,14 @@ static void stm32n6_spi_pump(Stm32n6SpiState *s)
         }
         if (tx_en) {
             if (s->tx_count == 0) {
-                /* TxFIFO empty: master flow-control stop (TXP/TXC set) */
+                /* TxFIFO empty: master flow-control stop */
                 break;
             }
             out = spi_tx_pop(s);
+            if (!s->session) {
+                /* TSIZE=0: TXC drops when bus activity starts */
+                s->sr &= ~R_SR_TXC_MASK;
+            }
         } else if (!rx_en) {
             break;
         }
@@ -390,7 +439,7 @@ static void stm32n6_spi_pump(Stm32n6SpiState *s)
             }
         }
     }
-    if (tx_en && s->tx_count == 0) {
+    if (tx_en && s->tx_count == 0 && !s->session) {
         /* TxFIFO drained and bus idle: TXC set (TSIZE = 0 behaviour) */
         s->sr |= R_SR_TXC_MASK;
     }
@@ -400,18 +449,25 @@ static void stm32n6_spi_pump(Stm32n6SpiState *s)
 static void stm32n6_spi_update(Stm32n6SpiState *s)
 {
     uint32_t sr = spi_calc_sr(s);
-    bool level =
-        ((sr & R_SR_RXP_MASK) && (s->ier & R_IER_RXPIE_MASK)) ||
-        ((sr & R_SR_TXP_MASK) && (s->ier & R_IER_TXPIE_MASK)) ||
-        ((sr & R_SR_DXP_MASK) && (s->ier & R_IER_DXPIE_MASK)) ||
-        ((sr & (R_SR_EOT_MASK | R_SR_SUSP_MASK | R_SR_TXC_MASK)) &&
-         (s->ier & R_IER_EOTIE_MASK)) ||
-        ((sr & R_SR_TXTF_MASK) && (s->ier & R_IER_TXTFIE_MASK)) ||
-        ((sr & R_SR_UDR_MASK) && (s->ier & R_IER_UDRIE_MASK)) ||
-        ((sr & R_SR_OVR_MASK) && (s->ier & R_IER_OVRIE_MASK)) ||
-        ((sr & R_SR_CRCE_MASK) && (s->ier & R_IER_CRCEIE_MASK)) ||
-        ((sr & R_SR_TIFRE_MASK) && (s->ier & R_IER_TIFREIE_MASK)) ||
-        ((sr & R_SR_MODF_MASK) && (s->ier & R_IER_MODFIE_MASK));
+    bool level;
+
+    if (!(s->cr1 & R_CR1_SPE_MASK)) {
+        /* SPE=0 blocks all pending requests except MODF (RM0486 CR1.SPE) */
+        level = ((sr & R_SR_MODF_MASK) && (s->ier & R_IER_MODFIE_MASK));
+    } else {
+        level =
+            ((sr & R_SR_RXP_MASK) && (s->ier & R_IER_RXPIE_MASK)) ||
+            ((sr & R_SR_TXP_MASK) && (s->ier & R_IER_TXPIE_MASK)) ||
+            ((sr & R_SR_DXP_MASK) && (s->ier & R_IER_DXPIE_MASK)) ||
+            ((sr & (R_SR_EOT_MASK | R_SR_SUSP_MASK | R_SR_TXC_MASK)) &&
+             (s->ier & R_IER_EOTIE_MASK)) ||
+            ((sr & R_SR_TXTF_MASK) && (s->ier & R_IER_TXTFIE_MASK)) ||
+            ((sr & R_SR_UDR_MASK) && (s->ier & R_IER_UDRIE_MASK)) ||
+            ((sr & R_SR_OVR_MASK) && (s->ier & R_IER_OVRIE_MASK)) ||
+            ((sr & R_SR_CRCE_MASK) && (s->ier & R_IER_CRCEIE_MASK)) ||
+            ((sr & R_SR_TIFRE_MASK) && (s->ier & R_IER_TIFREIE_MASK)) ||
+            ((sr & R_SR_MODF_MASK) && (s->ier & R_IER_MODFIE_MASK));
+    }
 
     qemu_set_irq(s->irq, level);
 }
@@ -443,25 +499,48 @@ static void stm32n6_spi_cr1_write(Stm32n6SpiState *s, uint32_t v)
 {
     bool was_spe = (s->cr1 & R_CR1_SPE_MASK) != 0;
     bool was_cstart = (s->cr1 & R_CR1_CSTART_MASK) != 0;
+    bool was_iolock = (s->cr1 & R_CR1_IOLOCK_MASK) != 0;
+    bool modf = (s->sr & R_SR_MODF_MASK) != 0;
+    bool written_iolock = (v & R_CR1_IOLOCK_MASK) != 0;
+    bool written_cstart = (v & R_CR1_CSTART_MASK) != 0;
     bool csusp;
 
-    /* While MODF is active SPE reads 0 and cannot be set (MODF is never
-     * raised by this model, so this is only reachable via SR games.)
+    /* While MODF is active SPE reads 0 and cannot be set; MODF also clears
+     * IOLOCK. (MODF is never raised by this model, so this is only
+     * reachable via SR games.)
      */
-    if (s->sr & R_SR_MODF_MASK) {
+    if (modf) {
         v = FIELD_DP32(v, CR1, SPE, 0);
     }
-    /* IOLOCK is writable only while the SPI is disabled */
-    if (was_spe) {
-        v = FIELD_DP32(v, CR1, IOLOCK, FIELD_EX32(s->cr1, CR1, IOLOCK));
+
+    /* IOLOCK is rs and write-protected while SPE=1: writing 1 sets it,
+     * writing 0 has no effect, and it is cleared only by reset or MODF.
+     */
+    if (modf) {
+        v = FIELD_DP32(v, CR1, IOLOCK, 0);
+    } else if (was_spe) {
+        v = FIELD_DP32(v, CR1, IOLOCK, was_iolock);
+    } else {
+        v = FIELD_DP32(v, CR1, IOLOCK, was_iolock | written_iolock);
     }
     /* CSUSP is self-clearing and reads as zero */
     csusp = (v & R_CR1_CSUSP_MASK) != 0;
     v = FIELD_DP32(v, CR1, CSUSP, 0);
 
-    /* CSTART can be set only with SPE set */
-    if ((v & R_CR1_CSTART_MASK) && !(v & R_CR1_SPE_MASK)) {
+    /* CSTART is rs and can be set by software only while SPE=1 and no
+     * suspension is pending. Writing 0 has no effect; hardware clears it
+     * on EOT, CSUSP and disable.
+     */
+    if (!(v & R_CR1_SPE_MASK)) {
         v = FIELD_DP32(v, CR1, CSTART, 0);
+    } else {
+        v = FIELD_DP32(v, CR1, CSTART, was_cstart | written_cstart);
+        if ((s->sr & R_SR_SUSP_MASK) && !was_cstart) {
+            /* a new CSTART set has no effect while SUSP is set; an
+             * already-set CSTART (automatic MASRX suspension) stays set
+             */
+            v = FIELD_DP32(v, CR1, CSTART, 0);
+        }
     }
 
     if (was_spe && !(v & R_CR1_SPE_MASK)) {
@@ -473,14 +552,20 @@ static void stm32n6_spi_cr1_write(Stm32n6SpiState *s, uint32_t v)
         v = FIELD_DP32(v, CR1, CSTART, 0);
         s->sr |= R_SR_TXC_MASK;
     } else if (!was_spe && (v & R_CR1_SPE_MASK)) {
-        /* enable: FIFOs flushed, CRC/EOT/OVR/UDR cleared, counter armed */
+        /* enable: FIFOs flushed, CRC/EOT/OVR/UDR cleared, counter armed;
+         * TXC is set at enable only for TSIZE=0 (otherwise it mirrors EOT)
+         */
         spi_flush(s);
         s->sr &= ~(R_SR_EOT_MASK | R_SR_CRCE_MASK | R_SR_OVR_MASK |
                    R_SR_UDR_MASK);
-        s->sr |= R_SR_TXC_MASK;
         s->ctsize = FIELD_EX32(s->cr2, CR2, TSIZE);
         s->session = s->ctsize != 0;
         s->tx_pushed = 0;
+        if (s->session) {
+            s->sr &= ~R_SR_TXC_MASK;
+        } else {
+            s->sr |= R_SR_TXC_MASK;
+        }
     }
 
     s->cr1 = v;
@@ -491,6 +576,14 @@ static void stm32n6_spi_cr1_write(Stm32n6SpiState *s, uint32_t v)
         s->sr |= R_SR_SUSP_MASK;
     }
     if ((s->cr1 & R_CR1_CSTART_MASK) && !was_cstart) {
+        /* TSIZE is sampled at each CSTART; zero arms an endless transfer.
+         * Frames already uploaded before CSTART count for this session.
+         */
+        s->ctsize = FIELD_EX32(s->cr2, CR2, TSIZE);
+        s->session = s->ctsize != 0;
+        s->tx_pushed = s->session
+                           ? MIN((uint32_t)s->tx_count, (uint32_t)s->ctsize)
+                           : 0;
         stm32n6_spi_pump(s);
     } else {
         stm32n6_spi_update(s);
@@ -505,6 +598,7 @@ static void stm32n6_spi_txdr_write(Stm32n6SpiState *s, uint64_t val,
     uint32_t mask = spi_frame_mask(s);
     unsigned n = (fb <= 2 && size >= fb) ? size / fb : 1;
     unsigned i;
+    uint32_t tsize = FIELD_EX32(s->cr2, CR2, TSIZE);
 
     /* FIFOs cannot be accessed while the SPI is disabled */
     if (!(s->cr1 & R_CR1_SPE_MASK)) {
@@ -512,6 +606,12 @@ static void stm32n6_spi_txdr_write(Stm32n6SpiState *s, uint64_t val,
     }
     for (i = 0; i < n; i++) {
         uint32_t frame = (val >> (i * 8 * fb)) & mask;
+
+        if (s->session && s->tx_pushed >= tsize) {
+            /* redundant writes beyond the TSIZE hardware counter are
+             * discarded (RM0486 67.4.12) */
+            break;
+        }
         if (!spi_tx_push(s, frame)) {
             /* TxFIFO full: the write is discarded; this IP defines no
              * error flag for it (UDR is slave-reception scoped)
@@ -520,14 +620,12 @@ static void stm32n6_spi_txdr_write(Stm32n6SpiState *s, uint64_t val,
         }
         s->tx_pushed++;
     }
-    if (s->session && s->tx_pushed >= FIELD_EX32(s->cr2, CR2, TSIZE)) {
+    if (s->session && s->tx_pushed >= tsize) {
         /* all TSIZE data uploaded */
         s->sr |= R_SR_TXTF_MASK;
         s->ier &= ~(R_IER_TXPIE_MASK | R_IER_DXPIE_MASK);
     }
-    if (s->tx_count) {
-        s->sr &= ~R_SR_TXC_MASK;
-    }
+    /* TXC is handled by the pump (it mirrors EOT when TSIZE > 0) */
     stm32n6_spi_pump(s);
 }
 
@@ -555,9 +653,10 @@ static uint64_t stm32n6_spi_read(void *opaque, hwaddr addr, unsigned size)
     case A_CR1:
         return spi_extract(s->cr1, addr, size);
     case A_CR2:
-        return spi_extract(s->cr2, addr, size);
+        return spi_extract(s->cr2 & spi_tsize_mask(s), addr, size);
     case A_CFG1:
-        return spi_extract(s->cfg1, addr, size);
+        return spi_extract((s->cfg1 & spi_cfg1_mask(s)) | spi_cfg1_fixed(s),
+                           addr, size);
     case A_CFG2:
         return spi_extract(s->cfg2, addr, size);
     case A_IER:
@@ -572,14 +671,19 @@ static uint64_t stm32n6_spi_read(void *opaque, hwaddr addr, unsigned size)
     case A_RXDR:
         return stm32n6_spi_rxdr_read(s, size);
     case A_CRCPOLY:
-        return spi_extract(s->crcpoly, addr, size);
+        return spi_extract(s->crcpoly & spi_wide_mask(s), addr, size);
     case A_TXCRC:
     case A_RXCRC:
-        /* CRC engine not modelled: read as zero */
+        /* CRC engine not modelled: read as zero (upper half reserved on
+         * limited instances either way) */
         return 0;
     case A_UDRDR:
-        return spi_extract(s->udrdr, addr, size);
+        return spi_extract(s->udrdr & spi_wide_mask(s), addr, size);
     case A_I2SCFGR:
+        /* reserved for instances without I2S (SPI4/SPI5) */
+        if (spi_limited(s)) {
+            return 0;
+        }
         return spi_extract(s->i2scfgr, addr, size);
     default:
         qemu_log_mask(LOG_GUEST_ERROR, "%s: Bad offset 0x%" HWADDR_PRIx "\n",
@@ -598,16 +702,35 @@ static void stm32n6_spi_write(void *opaque, hwaddr addr, uint64_t val64,
     case A_CR1:
         stm32n6_spi_cr1_write(s, spi_merge(s->cr1, addr, val64, size));
         return;
-    case A_CR2:
-        s->cr2 = spi_merge(s->cr2, addr, val64, size);
+    case A_CR2: {
+        uint32_t old_tsize = FIELD_EX32(s->cr2, CR2, TSIZE);
+        uint32_t v = spi_merge(s->cr2, addr, val64, size) &
+                     spi_tsize_mask(s);
+        uint32_t new_tsize = FIELD_EX32(v, CR2, TSIZE);
+
+        s->cr2 = v;
+        if (old_tsize != new_tsize && (s->cr1 & R_CR1_SPE_MASK) &&
+            !(s->cr1 & R_CR1_CSTART_MASK)) {
+            /* TSIZE changed while idle: re-arm the session so pre-CSTART
+             * TXDR uploads are still bounded by the new hardware counter
+             */
+            s->ctsize = new_tsize;
+            s->session = s->ctsize != 0;
+            s->tx_pushed = s->session
+                               ? MIN((uint32_t)s->tx_count,
+                                     (uint32_t)s->ctsize)
+                               : 0;
+        }
         return;
+    }
     case A_CFG1:
         if (s->cr1 & R_CR1_SPE_MASK) {
             qemu_log_mask(LOG_GUEST_ERROR, "%s: CFG1 write-protected\n",
                           __func__);
             return;
         }
-        s->cfg1 = spi_merge(s->cfg1, addr, val64, size);
+        s->cfg1 = (spi_merge(s->cfg1, addr, val64, size) &
+                   spi_cfg1_mask(s)) | spi_cfg1_fixed(s);
         stm32n6_spi_update(s);
         return;
     case A_CFG2:
@@ -655,6 +778,12 @@ static void stm32n6_spi_write(void *opaque, hwaddr addr, uint64_t val64,
         }
         if (v & R_IFCR_SUSPC_MASK) {
             s->sr &= ~R_SR_SUSP_MASK;
+            /* clearing SUSP releases an automatic (MASRX) suspension; a
+             * software CSUSP already cleared CSTART and stays stopped */
+            if ((s->cr1 & R_CR1_SPE_MASK) && (s->cr1 & R_CR1_CSTART_MASK)) {
+                stm32n6_spi_pump(s);
+                return;
+            }
         }
         stm32n6_spi_update(s);
         return;
@@ -671,7 +800,8 @@ static void stm32n6_spi_write(void *opaque, hwaddr addr, uint64_t val64,
                           "%s: CRCPOLY write-protected\n", __func__);
             return;
         }
-        s->crcpoly = spi_merge(s->crcpoly, addr, val64, size);
+        s->crcpoly = spi_merge(s->crcpoly, addr, val64, size) &
+                     spi_wide_mask(s);
         return;
     case A_TXCRC:
     case A_RXCRC:
@@ -684,9 +814,16 @@ static void stm32n6_spi_write(void *opaque, hwaddr addr, uint64_t val64,
                           __func__);
             return;
         }
-        s->udrdr = spi_merge(s->udrdr, addr, val64, size);
+        s->udrdr = spi_merge(s->udrdr, addr, val64, size) &
+                   spi_wide_mask(s);
         return;
     case A_I2SCFGR:
+        /* reserved for instances without I2S (SPI4/SPI5) */
+        if (spi_limited(s)) {
+            qemu_log_mask(LOG_GUEST_ERROR, "%s: I2SCFGR reserved\n",
+                          __func__);
+            return;
+        }
         s->i2scfgr = spi_merge(s->i2scfgr, addr, val64, size);
         return;
     default:

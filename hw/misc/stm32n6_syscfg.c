@@ -204,6 +204,7 @@ static void stm32n6_syscfg_write(void *opaque, hwaddr offset, uint64_t value,
     Stm32n6SyscfgState *s = STM32N6_SYSCFG(opaque);
     const Stm32n6SyscfgReg *r = stm32n6_syscfg_reg(offset);
     uint32_t val = (uint32_t)value;
+    uint32_t mask = r ? r->mask : 0;
     uint32_t *reg = &s->regs[offset / 4];
 
     if (!r) {
@@ -220,22 +221,25 @@ static void stm32n6_syscfg_write(void *opaque, hwaddr offset, uint64_t value,
     }
 
     if (offset == SYSCFG_CM55TCMCR) {
-        /* CFGDTCMSZ/CFGITCMSZ take the first write and then lock. */
+        /* CFGDTCMSZ/CFGITCMSZ take the first write and then lock; exclude
+         * the locked size byte from the generic masked update so it is not
+         * cleared by the same write (or by any later write). */
         if (!s->tcm_size_locked) {
             s->tcm_size_locked = true;
             *reg = (*reg & ~SYSCFG_CM55TCMCR_SZ) |
                    (val & SYSCFG_CM55TCMCR_SZ);
         }
+        mask &= ~SYSCFG_CM55TCMCR_SZ;
         val &= ~SYSCFG_CM55TCMCR_SZ;
     }
 
     if (r->flags & SYSCFG_REG_STICKY) {
-        *reg |= val & r->mask;
+        *reg |= val & mask;
         return;
     }
 
     /* reserved bits keep their reset value */
-    *reg = (*reg & ~r->mask) | (val & r->mask);
+    *reg = (*reg & ~mask) | (val & mask);
 
     if (offset == SYSCFG_CM55PAHBWPR && (val & SYSCFG_PAHB_ERROR_ACK)) {
         s->regs[SYSCFG_AHBWP_ERROR_SR / 4] = 0;

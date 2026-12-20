@@ -15,10 +15,11 @@
  *
  *  - every register of the RCC_TypeDef span is a plain RW word; a write
  *    to any offset of the window is accepted;
- *  - the clock-ready flags read as 1 no matter what was written, so any
- *    HAL/LL "wait until ready" loop terminates on its first read. The
- *    flags are the RCC_SR_*RDY bits (SR, 0x0004) and the ready interrupt
- *    flags RCC_CIFR_*RDYF (CIFR, 0x0128), both OR'ed in at read time;
+ *  - the clock-ready flags follow the matching RCC_CR enable bits, so a
+ *    poll after enabling terminates and a poll after disabling sees the
+ *    flag clear. The flags are the RCC_SR_*RDY bits (SR, 0x0004) and the
+ *    ready interrupt flags RCC_CIFR_*RDYF (CIFR, 0x0128);
+
  *  - the set / clear alias banks behave like the hardware: CSR (0x0800)
  *    sets and CCR (0x1000) clears the CR (0x0000) enable bits, STOPCCR
  *    (0x1008) clears STOPCR (0x0008), and every *SR status bank (0x0A08

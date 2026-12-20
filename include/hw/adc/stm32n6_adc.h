@@ -11,15 +11,24 @@
  * Model scope (see hw/adc/stm32n6_adc.c for the behavioural contract):
  *   - enable handshake (ADEN/ADRDY, ADDIS) and held calibration
  *     mode (RM0486 32.4.8: ADCAL set with ADEN=1 and held; CALFACT
- *     writable only inside it),
+ *     writable only inside it; calibration conversions report a
+ *     zero-offset code plus the CALADDOS offset so the procedure
+ *     converges),
  *   - sequencer of up to 16 channels with virtual-time conversion
  *     timing (sampling + SAR phases in half-ADC-cycles of clk-hz),
  *   - immediate (EXTEN=00) and GPIO hardware-triggered starts
  *     (single "exttrg" line; EXTEN 01/10/11 = rising/falling/both;
+ *     ADSTART stays armed across EOS in single hardware-trigger mode;
  *     SWTRIG never triggers, SMPTRIG mode is not modelled),
- *   - regular-group oversampling (ROVSE with OSR/LSHIFT, sum mode),
+ *   - regular-group oversampling (ROVSE with OVSR ratio, OVSS right
+ *     shift with nearest rounding, LSHIFT left shift; 22-bit sum;
+ *     LSHIFT also applies to non-oversampled results),
+ *   - regular data register FIFO (8 levels when OVRMOD=0; overwrite
+ *     when OVRMOD=1),
  *   - minimal injected group: JADSTART converts JL+1 entries into
- *     JDR1..4 at once (instantaneous, SW-trigger-only, no queue),
+ *     JDR1..4 at once (instantaneous, SW-trigger-only, no queue;
+ *     JADSTART self-clears for JEXTEN=00 and on JADSTP; reading a JDR
+ *     clears JEOC),
  *   - internal channels VREFINT/VBAT/4/VDDCORE/VREF+ with fixed codes
  *     gated by CCR.VREFEN / CCR.VBATEN / OR.OP2,
  *   - level interrupt output "irq" = (ISR & IER) != 0.
@@ -27,8 +36,9 @@
  * Not modelled (behaves disabled, logged once): DMA (DMNGT != 0), dual
  * mode (CCR.DUAL != 0), discontinuous modes, injected queue and its
  * external triggers (JEXTEN), injected oversampling, JAUTO, analog
- * watchdogs, differential mode (DIFSEL), TROVS/SMPTRIG/BULB, offset
- * correction application (OFCFGRx/OFRx are stored).
+ * watchdogs, differential mode (DIFSEL), TROVS/SMPTRIG/BULB, gain
+ * compensation (GCOMP stored), offset correction application (OFCFGRy
+ * POSOFF/USAT/SSAT/OFFSET_CH and OFRy OFFSET are stored).
  *
  * Qdev properties for machine integrators:
  *   "clk-hz"   uint32, default 24000000 - ADC kernel clock in Hz
@@ -58,6 +68,7 @@ OBJECT_DECLARE_SIMPLE_TYPE(Stm32n6AdcState, STM32N6_ADC)
 #define STM32N6_ADC_MMIO_SIZE   0x400
 #define STM32N6_ADC_AIN_COUNT   20
 #define STM32N6_ADC_JDR_COUNT   4
+#define STM32N6_ADC_DR_FIFO_DEPTH 8
 
 /* Per-ADC registers, offsets from ADC_TypeDef in stm32n657xx.h */
 #define STM32N6_ADC_ISR      0x000
@@ -103,6 +114,11 @@ OBJECT_DECLARE_SIMPLE_TYPE(Stm32n6AdcState, STM32N6_ADC)
 #define STM32N6_ADC_CH_INTREF  17
 #define STM32N6_ADC_CH_VREFP   19
 
+typedef struct AdcAinLine {
+    Stm32n6AdcState *s;
+    uint8_t channel;
+} AdcAinLine;
+
 /**
  * struct Stm32n6AdcState - register and sequencer state of one ADC
  *
@@ -114,10 +130,14 @@ OBJECT_DECLARE_SIMPLE_TYPE(Stm32n6AdcState, STM32N6_ADC)
  *     right after realize (plain pointer, not a qdev link: the CSR
  *     image is only read from MMIO, never during device setup)
  * @isr..@or_: the ADC registers (RVs per the model contract; CR resets
- *     with DEEPPWD set, CFGR1 resets 0, GCOMP resets 0x1000, the
- *     watchdog high thresholds reset to full scale)
+ *     with DEEPPWD set, CFGR1 resets 0x80000000 (JQDIS=1), GCOMP
+ *     resets 0x1000, the watchdog high thresholds reset to full scale)
  * @ccr: common CCR, stored by the master instance only
  * @ain: last value presented on each analog line, 16-bit domain
+ * @ain_lines: per-line opaque allocations, freed at instance finalize
+ * @dr_fifo: regular DR FIFO storage (OVRMOD=0)
+ * @dr_fifo_head: index of the oldest entry in dr_fifo
+ * @dr_fifo_count: number of valid entries in dr_fifo
  * @enable_timer: one-shot ADRDY delay after ADEN
  * @conv_timer: regular sequencer phase timer (sampling then SAR)
  * @reg_active: a regular sequence is converting
@@ -127,9 +147,12 @@ OBJECT_DECLARE_SIMPLE_TYPE(Stm32n6AdcState, STM32N6_ADC)
  * @reg_idx: index of the entry now converting in the snapshot
  * @reg_len: number of entries in the running sequence snapshot
  * @reg_sq: channel number of each entry in the running snapshot
- * @ovs_acc: regular oversampling accumulator
+ * @ovs_acc: regular oversampling accumulator (sum of RES-width codes)
  * @ovs_left: oversampling conversions left to sum for this entry
  * @logged_unimp: features already reported through LOG_UNIMP
+ *
+ * Reset clears registers and sequencer state but deliberately keeps
+ * the externally driven GPIO input state (ain and exttrg_level).
  */
 struct Stm32n6AdcState {
     /* <private> */
@@ -156,6 +179,9 @@ struct Stm32n6AdcState {
     uint32_t sqr3;
     uint32_t sqr4;
     uint32_t dr;
+    uint32_t dr_fifo[STM32N6_ADC_DR_FIFO_DEPTH];
+    uint8_t dr_fifo_head;
+    uint8_t dr_fifo_count;
     uint32_t jsqr;
     uint32_t ofcfgr1;
     uint32_t ofcfgr2;
@@ -181,6 +207,7 @@ struct Stm32n6AdcState {
     uint32_t ccr;
 
     uint16_t ain[STM32N6_ADC_AIN_COUNT];
+    AdcAinLine *ain_lines[STM32N6_ADC_AIN_COUNT];
 
     QEMUTimer *enable_timer;
     QEMUTimer *conv_timer;
@@ -193,7 +220,7 @@ struct Stm32n6AdcState {
     uint8_t reg_len;
     uint8_t reg_sq[16];
     uint32_t ovs_acc;
-    uint8_t ovs_left;
+    uint16_t ovs_left;
 
     uint32_t logged_unimp;
 };

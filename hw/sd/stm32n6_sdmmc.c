@@ -36,21 +36,28 @@
  *     CMDSENT (WAITRESP = 00), CMDREND (response captured) or CTIMEOUT (no
  *     response on the bus). CCRCFAIL is never raised: the attached card model
  *     does not corrupt responses.
- *   - WAITINT (interrupt mode) waits for a card interrupt on real hardware and
- *     disables the command timeout. A model that waits forever is a guest
- *     hang, so the wait ends with CTIMEOUT like any unanswered command.
+ *   - WAITPEND (stream transmit only) keeps the CPSM in the Pending state
+ *     until the active transfer reaches DATACOUNT = 0 (or the guest clears
+ *     WAITPEND); WAITINT (interrupt mode, eMMC Wait-IRQ) disables the command
+ *     timeout and waits in the CPSM Wait state for a card interrupt response.
+ *     No card interrupt is modelled: the guest leaves that wait by clearing
+ *     WAITINT in CMD, which makes the host send its own R5 response (CMDREND).
  *   - DPSM: data moves as soon as it is available. A receive transfer pulls
  *     what the card offers into the FIFO (up to the FIFO depth, refilled
  *     whenever the host pops the FIFO); if the card has nothing to send the
  *     transfer ends with DTIMEOUT (DTIMER does not elapse in simulated time).
  *     A transmit transfer drains the FIFO to the card as it is written.
- *     DBCKEND is set per completed block and DATAEND when DCOUNT reaches 0.
+ *     DBCKEND is set per completed block (not in stream mode) and DATAEND when
+ *     DCOUNT reaches 0 in both block and stream modes. DTHOLD holds both
+ *     transmission and reception at a block boundary: with IDMAEN = 1 the FIFO
+ *     is flushed and the DPSM goes Idle, with IDMAEN = 0 the DPSM stays active
+ *     until the firmware writes DCTRL.FIFORST.
  *   - TXUNDERR and RXOVERR are never raised: observing an underrun or an
  *     overrun requires the card to outrun the host at SDMMC_CK rate. The
  *     receive path simply stops pulling at FIFO full and refills on the next
  *     host read (CLKCR.HWFC_EN is documented as always effective), and a
  *     transmit transfer that gets no FIFO data stays pending until the host
- *     clears DCTRL.DTEN or issues CMDSTOP, as the DPSM does in hardware.
+ *     issues CMDSTOP (or writes FIFORST while held), as the DPSM does.
  *   - BUSYD0 is the inverted SDMMC_D0 level sampled after a command response
  *     (RM 30.10.11 bit 20). The QEMU card model keeps its data lines released
  *     and signals busy through its internal state, so BUSYD0 reads 0 and
@@ -58,12 +65,15 @@
  *     that a bus driver's busy-wait path is exercised, not stalled.
  *
  * Not modelled (stored only, or never raised): the power/clock pads and the
- * 74-clock enable sequence (PWRCTRL does not gate the state machines),
- * PWRSAV/NEGEDGE/BUSSPEED/DDR signalling (only the DDR length truncation of
- * RM 30.10.8 is honoured), SELCLKRX receive-clock selection and the DLYB clock
- * path, Read Wait (RWSTART/RWSTOP/RWMOD), SDIO interrupt signalling (SDIOIT,
- * SDIOEN), boot mode and its ACKTIME / ACKFAIL / ACKTIMEOUT flags,
- * CMDSUSPEND interrupt periods, boot-acknowledge reception (BOOTACKEN), the
+ * 74-clock enable sequence (PWRCTRL does not gate the state machines; the
+ * voltage-switch CKSTOP/VSWEND handshake is modelled, with VSWEND completion
+ * reported on the next STA read after VSWITCH = 1), PWRSAV/NEGEDGE/BUSSPEED/
+ * DDR signalling (only the DDR length truncation of RM 30.10.8 and the
+ * DBLOCKSIZE = 0000 DDR rejection are honoured), SELCLKRX receive-clock
+ * selection and the DLYB clock path, Read Wait (RWSTART/RWSTOP/RWMOD), SDIO
+ * interrupt signalling (SDIOIT, SDIOEN), boot mode and its ACKTIME / ACKFAIL /
+ * ACKTIMEOUT flags, CMDSUSPEND interrupt periods, boot-acknowledge reception
+ * (BOOTACKEN), the
  * FIFO threshold (FIFOTHR.THR) and the hardware flow control block gap.
  */
 
@@ -208,6 +218,21 @@ REG32(FIFO, 0x80)
 #define STA_STATIC_MASK   0x1FE00FFF
 #define STA_DYNAMIC_MASK  0x001FF000
 
+/* Writable-bit masks for the registers with reserved fields (RM0486 30.10). */
+#define POWER_WRITABLE_MASK      0x0000001F
+#define CLKCR_WRITABLE_MASK      0x003FD3FF
+#define CMD_WRITABLE_MASK        0x0001FFFF
+#define DLEN_WRITABLE_MASK       0x01FFFFFF
+#define DCTRL_WRITABLE_MASK      0x00003FFF
+#define MASK_WRITABLE_MASK       0x17E6CFFF
+#define ACKTIME_WRITABLE_MASK    0x01FFFFFF
+#define FIFOTHR_WRITABLE_MASK    0x0000000F
+#define IDMACTRL_WRITABLE_MASK   0x00000003
+#define IDMABSIZE_WRITABLE_MASK  0x0001FFC0
+#define IDMALAR_WRITABLE_MASK    0xE000FFFC
+#define IDMABASER_WRITABLE_MASK  0xFFFFFFFC
+#define IDMABAR_WRITABLE_MASK    0xFFFFFFFC
+
 /* IDMA is moved through this scratch buffer, one chunk at a time. */
 #define STM32N6_SDMMC_IDMA_CHUNK 256
 /* Linked list walk guard: a malformed/cyclic list must not spin the model. */
@@ -334,30 +359,82 @@ static void stm32n6_sdmmc_data_end(Stm32n6SdmmcState *s)
 }
 
 static void stm32n6_sdmmc_idma_run(Stm32n6SdmmcState *s);
+static void stm32n6_sdmmc_send_command(Stm32n6SdmmcState *s);
+static void stm32n6_sdmmc_release_pending_cmd(Stm32n6SdmmcState *s);
+
+/* DTHOLD holds transmission and reception at a data block boundary. */
+static bool stm32n6_sdmmc_holding(const Stm32n6SdmmcState *s)
+{
+    return (s->sta & R_STA_DHOLD_MASK) != 0 ||
+           ((s->cmd & R_CMD_DTHOLD_MASK) && s->data_count > 0 &&
+            s->block_progress == 0);
+}
+
+/*
+ * Enter the DTHOLD state at a block boundary. With IDMA enabled the FIFO is
+ * flushed and the DPSM goes Idle; with IDMA disabled it waits for the
+ * firmware FIFORST write (RM0486 30.10.9 Wait_S / Wait_R DTHOLD rules).
+ */
+static bool stm32n6_sdmmc_data_hold(Stm32n6SdmmcState *s)
+{
+    bool receive = FIELD_EX32(s->dctrl, DCTRL, DTDIR) != 0;
+    bool idma = stm32n6_sdmmc_idma_enabled(s);
+
+    stm32n6_sdmmc_set_flags(s, R_STA_DHOLD_MASK);
+    if (!receive) {
+        /* transmit Wait_S hold: the current block completed */
+        stm32n6_sdmmc_set_flags(s, R_STA_DBCKEND_MASK);
+    }
+    if (idma || (s->dctrl & R_DCTRL_FIFORST_MASK)) {
+        stm32n6_sdmmc_data_stop(s, true);
+        return true;
+    }
+    stm32n6_sdmmc_update_irq(s);
+    return false;
+}
 
 /* DCTRL.DTEN or CMD.CMDTRANS started the DPSM: RM0486 30.10.9 / 30.10.4. */
-static void stm32n6_sdmmc_data_start(Stm32n6SdmmcState *s)
+static bool stm32n6_sdmmc_data_start(Stm32n6SdmmcState *s)
 {
     uint32_t mode = FIELD_EX32(s->dctrl, DCTRL, DTMODE);
     uint32_t len = FIELD_EX32(s->dlen, DLEN, DATALENGTH);
     uint32_t blk = 1u << FIELD_EX32(s->dctrl, DCTRL, DBLOCKSIZE);
+    bool ddr = FIELD_EX32(s->clkcr, CLKCR, DDR) != 0;
 
-    s->stream = (mode == 2);
-    s->block_bytes = blk;
-    s->block_progress = 0;
-
+    /* RM0486 30.10.8: DATALENGTH = 0 transfers no data; DTEN is cleared. */
+    if (len == 0) {
+        s->dctrl &= ~R_DCTRL_DTEN_MASK;
+        return false;
+    }
+    /*
+     * RM0486 30.10.9: with DDR = 1, DBLOCKSIZE = 0000 is illegal and no
+     * data are transferred.
+     */
+    if (ddr && (mode == 0 || mode == 3) && blk == 1) {
+        s->dctrl &= ~R_DCTRL_DTEN_MASK;
+        return false;
+    }
     /* RM0486 30.10.8: DDR truncates the length to a multiple of 2 bytes. */
-    if (FIELD_EX32(s->clkcr, CLKCR, DDR) && FIELD_EX32(s->clkcr, CLKCR, WIDBUS)) {
+    if (ddr) {
         len &= ~1u;
     }
-    /* RM0486 30.10.9: a block transfer truncates to a multiple of the block. */
-    if (!s->stream) {
-        len -= len % blk;
+
+    s->stream = (mode == 2);
+    s->block_progress = 0;
+    if (mode == 1) {
+        /* SDIO multibyte: the block length is DATALENGTH (RM table 219). */
+        s->block_bytes = len ? len : 1;
+    } else {
+        s->block_bytes = blk;
+        if (!s->stream) {
+            /* RM0486 30.10.9: block mode truncates to a multiple of block. */
+            len -= len % blk;
+        }
     }
 
     s->data_count = len;
-    stm32n6_sdmmc_fifo_reset(s);
     s->dpsm_active = true;
+    return true;
 }
 
 /*
@@ -375,6 +452,16 @@ static void stm32n6_sdmmc_data_run(Stm32n6SdmmcState *s)
     if (stm32n6_sdmmc_idma_enabled(s)) {
         /* IDMA owns the data path; the FIFO register window is not used. */
         stm32n6_sdmmc_idma_run(s);
+        return;
+    }
+
+    if (s->data_count == 0) {
+        stm32n6_sdmmc_data_end(s);
+        stm32n6_sdmmc_release_pending_cmd(s);
+        return;
+    }
+    if (stm32n6_sdmmc_holding(s)) {
+        stm32n6_sdmmc_data_hold(s);
         return;
     }
 
@@ -404,14 +491,13 @@ static void stm32n6_sdmmc_data_run(Stm32n6SdmmcState *s)
             sdbus_read_data(&s->sdbus, buf, chunk);
             stm32n6_sdmmc_fifo_push(s, buf, chunk);
             stm32n6_sdmmc_data_progress(s, chunk);
+            if (stm32n6_sdmmc_holding(s)) {
+                stm32n6_sdmmc_data_hold(s);
+                return;
+            }
         }
     } else {
-        /* transmit: host to card; CMD.DTHOLD holds the DPSM in Wait_S */
-        if (s->data_count > 0 && s->fifo_count > 0 &&
-            (s->cmd & R_CMD_DTHOLD_MASK)) {
-            stm32n6_sdmmc_set_flags(s, R_STA_DHOLD_MASK);
-            return;
-        }
+        /* transmit: host to card */
         while (s->data_count > 0 && s->fifo_count > 0) {
             uint32_t chunk = MIN(s->data_count, MIN(s->fifo_count,
                                                     (uint32_t)sizeof(buf)));
@@ -419,11 +505,16 @@ static void stm32n6_sdmmc_data_run(Stm32n6SdmmcState *s)
             /* With no card on the bus this consumes and discards the data. */
             sdbus_write_data(&s->sdbus, buf, chunk);
             stm32n6_sdmmc_data_progress(s, chunk);
+            if (stm32n6_sdmmc_holding(s)) {
+                stm32n6_sdmmc_data_hold(s);
+                return;
+            }
         }
     }
 
-    if (!s->stream && s->data_count == 0) {
+    if (s->data_count == 0) {
         stm32n6_sdmmc_data_end(s);
+        stm32n6_sdmmc_release_pending_cmd(s);
     } else {
         stm32n6_sdmmc_update_irq(s);
     }
@@ -435,6 +526,24 @@ static uint32_t stm32n6_sdmmc_be32(const uint8_t *p)
 {
     return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) |
            ((uint32_t)p[2] << 8) | (uint32_t)p[3];
+}
+
+/* Little-endian 32-bit word from a guest memory buffer (STM32 is LE). */
+static uint32_t stm32n6_sdmmc_le32(const uint8_t *p)
+{
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
+           ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+/*
+ * RM0486 30.5.6: an IDMA transfer error stops the transfer, disables
+ * subsequent IDMA transfers and raises IDMATE.
+ */
+static void stm32n6_sdmmc_idma_fail(Stm32n6SdmmcState *s)
+{
+    s->idmactrl &= ~R_IDMACTRL_IDMAEN_MASK;
+    stm32n6_sdmmc_data_stop(s, true);
+    stm32n6_sdmmc_set_flags(s, R_STA_IDMATE_MASK);
 }
 
 /*
@@ -474,9 +583,7 @@ static bool stm32n6_sdmmc_idma_move(Stm32n6SdmmcState *s, hwaddr addr,
     return true;
 
 idma_error:
-    /* RM0486 30.5.6: reserved-address access stops further IDMA transfers. */
-    stm32n6_sdmmc_data_stop(s, false);
-    stm32n6_sdmmc_set_flags(s, R_STA_IDMATE_MASK);
+    stm32n6_sdmmc_idma_fail(s);
     return false;
 }
 
@@ -490,91 +597,124 @@ static void stm32n6_sdmmc_idma_run(Stm32n6SdmmcState *s)
     hwaddr addr = s->idmabaser & ~3u;
 
     if (s->data_count == 0) {
-        if (!s->stream) {
-            stm32n6_sdmmc_data_end(s);
-        }
+        stm32n6_sdmmc_data_end(s);
+        stm32n6_sdmmc_release_pending_cmd(s);
         return;
     }
 
     if (linked && buf_size == 0) {
         /* no buffer space can be described: IDMA transfer error */
-        stm32n6_sdmmc_data_stop(s, false);
-        stm32n6_sdmmc_set_flags(s, R_STA_IDMATE_MASK);
+        stm32n6_sdmmc_idma_fail(s);
         return;
     }
 
     while (s->data_count > 0) {
         hwaddr item;
-        uint32_t chunk = linked ? MIN(s->data_count, buf_size) : s->data_count;
+        uint32_t chunk;
+        uint32_t new_flags;
         uint8_t word[4];
 
+        if (stm32n6_sdmmc_holding(s)) {
+            stm32n6_sdmmc_data_hold(s);
+            return;
+        }
+        chunk = linked ? MIN(s->data_count, buf_size) : s->data_count;
+        if (!s->stream && s->block_progress > 0 &&
+            (s->cmd & R_CMD_DTHOLD_MASK)) {
+            /* DTHOLD stops at the end of the current data block */
+            chunk = MIN(chunk, s->block_bytes - s->block_progress);
+        }
         if (!stm32n6_sdmmc_idma_move(s, addr, chunk, receive)) {
             return;
         }
-        if (!linked) {
-            break;
-        }
+        addr += chunk;
 
-        /* one linked list buffer completed (RM0486 30.5.6) */
-        if (FIELD_EX32(flags, IDMALAR, ULA)) {
-            stm32n6_sdmmc_set_flags(s, R_STA_IDMABTC_MASK);
-        }
         if (s->data_count == 0) {
+            if (linked && (flags & R_IDMALAR_ULA_MASK)) {
+                stm32n6_sdmmc_set_flags(s, R_STA_IDMABTC_MASK);
+            }
             break;
+        }
+        if (stm32n6_sdmmc_holding(s)) {
+            if (linked && chunk == buf_size &&
+                (flags & R_IDMALAR_ULA_MASK)) {
+                stm32n6_sdmmc_set_flags(s, R_STA_IDMABTC_MASK);
+            }
+            stm32n6_sdmmc_data_hold(s);
+            return;
+        }
+        if (!linked) {
+            /* single-buffer channel: next chunk at the linear next address */
+            continue;
+        }
+        if (chunk < buf_size) {
+            /* DTHOLD split at a block boundary; still in the same buffer */
+            continue;
+        }
+        /* one linked list buffer completed (RM0486 30.5.6) */
+        if (flags & R_IDMALAR_ULA_MASK) {
+            stm32n6_sdmmc_set_flags(s, R_STA_IDMABTC_MASK);
         }
         if (!(flags & R_IDMALAR_ULA_MASK)) {
             /* list exhausted while SDMMC data remains: transfer error */
-            goto ll_error;
-        }
-        if (!(flags & R_IDMALAR_ABR_MASK)) {
-            /* loaded buffer not acknowledged as ready: transfer error */
-            goto ll_error;
+            stm32n6_sdmmc_idma_fail(s);
+            return;
         }
         if (++items > STM32N6_SDMMC_IDMA_MAX_ITEMS) {
-            goto ll_error;
+            stm32n6_sdmmc_idma_fail(s);
+            return;
         }
 
         /*
-         * Next item at IDMABA + IDMALA (IDMALA is the word-aligned byte
-         * offset, RM0486 30.10.19). The ULS bit of the *current* item says
-         * whether the *next* item carries an IDMABSIZE word (3-word item),
-         * otherwise the compacted 2-word structure is read.
+         * Next item at IDMABA + IDMALA (word-aligned byte offset, RM0486
+         * 30.10.19). A linked list item is laid out in memory as
+         *   word 0: IDMALAR (flags/offset of this item)
+         *   word 1: IDMABASE
+         *   word 2: IDMABSIZE, present only when the previous item's ULS = 1
+         * (Figure 241 / 30.5.6). ABR is evaluated for loaded items only, not
+         * for the first item programmed directly in the registers.
          */
         item = (s->idmabar & ~3u) + (flags & R_IDMALAR_IDMALA_MASK);
         if (dma_memory_read(s->dma_as, item, word, 4,
                             MEMTXATTRS_UNSPECIFIED) != MEMTX_OK) {
-            goto ll_error;
+            stm32n6_sdmmc_idma_fail(s);
+            return;
         }
-        addr = stm32n6_sdmmc_be32(word) & ~3u;
-        if (FIELD_EX32(flags, IDMALAR, ULS)) {
-            if (dma_memory_read(s->dma_as, item + 4, word, 4,
-                                MEMTXATTRS_UNSPECIFIED) != MEMTX_OK) {
-                goto ll_error;
-            }
-            buf_size = stm32n6_sdmmc_be32(word);
-            buf_size = FIELD_EX32(buf_size, IDMABSIZE, IDMABNDT) * 64u;
-            item += 8;
-        }
-        if (dma_memory_read(s->dma_as, item, word, 4,
+        new_flags = stm32n6_sdmmc_le32(word);
+        if (dma_memory_read(s->dma_as, item + 4, word, 4,
                             MEMTXATTRS_UNSPECIFIED) != MEMTX_OK) {
-            goto ll_error;
+            stm32n6_sdmmc_idma_fail(s);
+            return;
         }
-        flags = stm32n6_sdmmc_be32(word);
+        addr = stm32n6_sdmmc_le32(word) & ~3u;
+        if (flags & R_IDMALAR_ULS_MASK) {
+            uint32_t size;
+            if (dma_memory_read(s->dma_as, item + 8, word, 4,
+                                MEMTXATTRS_UNSPECIFIED) != MEMTX_OK) {
+                stm32n6_sdmmc_idma_fail(s);
+                return;
+            }
+            size = stm32n6_sdmmc_le32(word);
+            buf_size = FIELD_EX32(size, IDMABSIZE, IDMABNDT) * 64u;
+        }
+        if (!(new_flags & R_IDMALAR_ABR_MASK)) {
+            /* loaded buffer not acknowledged as ready: transfer error */
+            stm32n6_sdmmc_idma_fail(s);
+            return;
+        }
         if (buf_size == 0) {
-            goto ll_error;
+            stm32n6_sdmmc_idma_fail(s);
+            return;
         }
+        flags = new_flags;
     }
 
-    if (!s->stream && s->data_count == 0) {
+    if (s->data_count == 0) {
         stm32n6_sdmmc_data_end(s);
+        stm32n6_sdmmc_release_pending_cmd(s);
     } else {
         stm32n6_sdmmc_update_irq(s);
     }
-    return;
-
-ll_error:
-    stm32n6_sdmmc_data_stop(s, false);
-    stm32n6_sdmmc_set_flags(s, R_STA_IDMATE_MASK);
 }
 
 /* --- command path ------------------------------------------------------- */
@@ -615,7 +755,7 @@ static void stm32n6_sdmmc_capture_response(Stm32n6SdmmcState *s, uint32_t index,
      * response and the OCR responses R3/R7: CMD8, ACMD41, CMD58) reports
      * 111111b in RESPCMD.
      */
-    if (long_resp || index == 8 || index == 41 || index == 58) {
+    if (long_resp || index == 1 || index == 8 || index == 41 || index == 58) {
         s->respcmd = FIELD_DP32(0, RESPCMD, RESPCMD, 0x3F);
     } else {
         s->respcmd = FIELD_DP32(0, RESPCMD, RESPCMD, index);
@@ -644,6 +784,8 @@ static void stm32n6_sdmmc_send_command(Stm32n6SdmmcState *s)
     uint8_t resp[16] = { 0 };
     uint32_t waitresp = FIELD_EX32(s->cmd, CMD, WAITRESP);
     uint32_t index = FIELD_EX32(s->cmd, CMD, CMDINDEX);
+    uint32_t waitint = FIELD_EX32(s->cmd, CMD, WAITINT);
+    uint32_t waitpend = FIELD_EX32(s->cmd, CMD, WAITPEND);
     uint32_t flags = 0;
     bool started_data = false;
     bool transfered;
@@ -654,14 +796,38 @@ static void stm32n6_sdmmc_send_command(Stm32n6SdmmcState *s)
      * CPSMEN is cleared. RM0486 30.10.8: with CMDTRANS and DATALENGTH = 0
      * neither data nor command is transferred, DTEN and CPSMEN are cleared.
      */
-    if (s->dctrl & R_DCTRL_DTEN_MASK) {
-        s->cmd &= ~R_CMD_CPSMEN_MASK;
-        return;
-    }
     if ((s->cmd & R_CMD_CMDTRANS_MASK) &&
         FIELD_EX32(s->dlen, DLEN, DATALENGTH) == 0) {
         s->cmd &= ~R_CMD_CPSMEN_MASK;
         s->dctrl &= ~R_DCTRL_DTEN_MASK;
+        return;
+    }
+    if (s->dctrl & R_DCTRL_DTEN_MASK) {
+        s->cmd &= ~R_CMD_CPSMEN_MASK;
+        /*
+         * RM0486 30.10.4 CMDSTOP abort: a DTEN-started transfer is waiting
+         * for data with the DPSM active; the CMDSTOP request still aborts it.
+         */
+        if ((s->cmd & R_CMD_CMDSTOP_MASK) && s->dpsm_active &&
+            s->data_count > 0) {
+            stm32n6_sdmmc_data_stop(s, true);
+            s->sta |= R_STA_DABORT_MASK;
+            stm32n6_sdmmc_update_irq(s);
+        }
+        return;
+    }
+
+    /*
+     * RM0486 30.10.4 WAITPEND: the CPSM stays in the Pending state until an
+     * active stream transmit transfer ends, then sends the command. WAITPEND
+     * only applies to stream mode, 1-bit bus and DTDIR = transmit.
+     */
+    if (waitpend && FIELD_EX32(s->dctrl, DCTRL, DTMODE) == 2 &&
+        FIELD_EX32(s->clkcr, CLKCR, WIDBUS) == 0 &&
+        s->dpsm_active && !FIELD_EX32(s->dctrl, DCTRL, DTDIR) &&
+        s->data_count > 0) {
+        s->cpsm_active = true;
+        stm32n6_sdmmc_update_irq(s);
         return;
     }
 
@@ -672,7 +838,23 @@ static void stm32n6_sdmmc_send_command(Stm32n6SdmmcState *s)
     req.crc = 0;
     rlen = sdbus_do_command(&s->sdbus, &req, resp, sizeof(resp));
 
-    if (waitresp == 0) {
+    /*
+     * RM0486 30.6.4 WAITINT: interrupt mode (Wait-IRQ). The command is sent
+     * and the CPSM waits for an interrupt service request response. With no
+     * response on the bus the CPSM stays in the Wait state until the guest
+     * clears WAITINT in the command register (host sends its own R5).
+     */
+    if (waitint && rlen == 0) {
+        stm32n6_sdmmc_update_irq(s);
+        return;
+    }
+
+    if (waitint) {
+        /* an interrupt response arrived on the bus */
+        stm32n6_sdmmc_capture_response(s, index, resp, rlen);
+        flags |= R_STA_CMDREND_MASK;
+        transfered = true;
+    } else if (waitresp == 0) {
         flags |= R_STA_CMDSENT_MASK;
         transfered = true;
     } else if (rlen == 0) {
@@ -689,15 +871,29 @@ static void stm32n6_sdmmc_send_command(Stm32n6SdmmcState *s)
     s->cpsm_active = false;
     s->cmd &= ~R_CMD_CPSMEN_MASK;
 
-    if (transfered) {
-        if (s->cmd & R_CMD_CMDSTOP_MASK) {
-            if (s->dpsm_active) {
-                stm32n6_sdmmc_data_stop(s, true);
-                flags |= R_STA_DABORT_MASK;
-            }
-        } else if (s->cmd & R_CMD_CMDTRANS_MASK) {
-            stm32n6_sdmmc_data_start(s);
+    /*
+     * RM0486 30.10.4 CMDSTOP: the CPSM Abort signal is issued to the DPSM
+     * when the command is sent, independently of the command response.
+     */
+    if (s->cmd & R_CMD_CMDSTOP_MASK) {
+        if (s->dpsm_active && s->data_count > 0) {
+            stm32n6_sdmmc_data_stop(s, true);
+            flags |= R_STA_DABORT_MASK;
+        }
+    } else if (transfered && (s->cmd & R_CMD_CMDTRANS_MASK)) {
+        if (stm32n6_sdmmc_data_start(s)) {
             started_data = true;
+        }
+    }
+
+    if (transfered) {
+        /*
+         * RM0486 table 217: CKSTOP is set after a voltage switch command
+         * response with VSWITCHEN = 1 and the clock is stopped.
+         */
+        if (FIELD_EX32(s->power, POWER, VSWITCHEN) &&
+            (flags & R_STA_CMDREND_MASK)) {
+            flags |= R_STA_CKSTOP_MASK;
         }
         stm32n6_sdmmc_sample_busy(s);
     }
@@ -707,6 +903,15 @@ static void stm32n6_sdmmc_send_command(Stm32n6SdmmcState *s)
 
     if (started_data) {
         stm32n6_sdmmc_data_run(s);
+    }
+}
+
+/* Release a WAITPEND pending command once the stream transfer completed. */
+static void stm32n6_sdmmc_release_pending_cmd(Stm32n6SdmmcState *s)
+{
+    if (s->cpsm_active && (s->cmd & R_CMD_CPSMEN_MASK) &&
+        (s->cmd & R_CMD_WAITPEND_MASK)) {
+        stm32n6_sdmmc_send_command(s);
     }
 }
 
@@ -761,8 +966,24 @@ static uint64_t stm32n6_sdmmc_read(void *opaque, hwaddr addr,
         return s->dctrl;
     case A_DCOUNT:
         return FIELD_DP32(0, DCOUNT, DATACOUNT, s->data_count);
-    case A_STA:
-        return stm32n6_sdmmc_sta(s);
+    case A_STA: {
+        uint32_t v = stm32n6_sdmmc_sta(s);
+
+        /*
+         * RM0486 30.8 steps 5-9: VSWITCH = 1 stops SDMMC_CK (CKSTOP) during
+         * the critical section and sets VSWEND after the 5 ms + 1 ms delay.
+         * There is no timer model, so the first STA read reports the
+         * in-progress state and the following access sees completion.
+         */
+        if ((s->power & R_POWER_VSWITCH_MASK) &&
+            (s->sta & R_STA_CKSTOP_MASK) &&
+            !(s->sta & R_STA_VSWEND_MASK)) {
+            s->sta &= ~R_STA_CKSTOP_MASK;
+            s->sta |= R_STA_VSWEND_MASK;
+            stm32n6_sdmmc_update_irq(s);
+        }
+        return v;
+    }
     case A_ICR:
         return 0;
     case A_MASK:
@@ -803,9 +1024,8 @@ static void stm32n6_sdmmc_write(void *opaque, hwaddr addr, uint64_t val64,
         buf[3] = (value >> 24) & 0xff;
         /*
          * RM0486 30.10.21 restricts FIFO access to DPSMACT = 1; the gating is
-         * not enforced (data written early stays in the FIFO and is flushed
-         * when the next transfer starts), which keeps a host that fills the
-         * FIFO before setting DTEN working.
+         * not enforced, so data written before DTEN stays in the FIFO and is
+         * sent once the transfer starts (only FIFORST flushes it).
          */
         if (stm32n6_sdmmc_idma_enabled(s)) {
             qemu_log_mask(LOG_GUEST_ERROR,
@@ -826,32 +1046,73 @@ static void stm32n6_sdmmc_write(void *opaque, hwaddr addr, uint64_t val64,
 
     switch (addr) {
     case A_POWER: {
-        uint32_t cur = FIELD_EX32(s->power, POWER, PWRCTRL);
+        uint32_t cur_pwr = FIELD_EX32(s->power, POWER, PWRCTRL);
         uint32_t pwr = FIELD_EX32(value, POWER, PWRCTRL);
+        bool vswen_old = FIELD_EX32(s->power, POWER, VSWITCHEN) != 0;
+        bool vswen_new = FIELD_EX32(value, POWER, VSWITCHEN) != 0;
+        bool dirpol_old = FIELD_EX32(s->power, POWER, DIRPOL) != 0;
+        bool dirpol_new = FIELD_EX32(value, POWER, DIRPOL) != 0;
         bool vsw_old = FIELD_EX32(s->power, POWER, VSWITCH) != 0;
         bool vsw_new = FIELD_EX32(value, POWER, VSWITCH) != 0;
+        bool cpsm_en = (s->cmd & R_CMD_CPSMEN_MASK) != 0 || s->cpsm_active;
 
         /*
          * RM0486 30.10.1: PWRCTRL = 01 does not change the field, and a
-         * power-on state (11) latches: further writes are ignored.
+         * power-on state (11) latches: PWRCTRL stays 11.
          */
-        if (cur == 3 || pwr == 1) {
-            pwr = cur;
+        if (cur_pwr == 3 || pwr == 1) {
+            pwr = cur_pwr;
         }
-        s->power = value & ~(R_POWER_PWRCTRL_MASK | R_POWER_VSWITCH_MASK);
+        /* RM0486 30.10.1: DIRPOL is writable only in power-off (PWRCTRL = 00) */
+        if (cur_pwr != 0) {
+            dirpol_new = dirpol_old;
+        }
+        /* RM0486 30.10.1: VSWITCHEN is writable only while CPSMEN = 0 */
+        if (cpsm_en) {
+            vswen_new = vswen_old;
+        }
+        /*
+         * RM0486 30.8: the voltage switch transceiver needs DIRPOL = 1;
+         * DIRPOL = 0 requires VSWITCHEN = 0.
+         */
+        if (!dirpol_new) {
+            if (vswen_new) {
+                qemu_log_mask(LOG_GUEST_ERROR,
+                              "%s: VSWITCHEN written with DIRPOL = 0\n",
+                              __func__);
+            }
+            vswen_new = false;
+        }
+        /*
+         * RM0486 30.8: VSWITCH = 1 starts the timing critical section of the
+         * voltage switch sequence and must only be written with VSWITCHEN = 1.
+         */
+        if (vsw_new && !vswen_new) {
+            qemu_log_mask(LOG_GUEST_ERROR,
+                          "%s: VSWITCH written without VSWITCHEN\n", __func__);
+            vsw_new = vsw_old;
+        }
+
+        s->power = value & POWER_WRITABLE_MASK;
         s->power = FIELD_DP32(s->power, POWER, PWRCTRL, pwr);
+        s->power = FIELD_DP32(s->power, POWER, VSWITCHEN, vswen_new);
+        s->power = FIELD_DP32(s->power, POWER, DIRPOL, dirpol_new);
         s->power = FIELD_DP32(s->power, POWER, VSWITCH, vsw_new);
 
-        /* VSWITCH = 01 starts the UHS-I voltage switch critical section. */
         if (!vsw_old && vsw_new) {
+            /*
+             * Start the critical section: SDMMC_CK is stopped (CKSTOP), the
+             * clock is not restarted and VSWEND is cleared until the
+             * completion read reported by the STA read path.
+             */
             sdbus_set_voltage(&s->sdbus, SD_VOLTAGE_1_8V);
-            s->sta |= R_STA_VSWEND_MASK;
-            if (FIELD_EX32(s->power, POWER, VSWITCHEN)) {
-                s->sta |= R_STA_CKSTOP_MASK;
-            }
+            s->sta &= ~R_STA_VSWEND_MASK;
+            s->sta |= R_STA_CKSTOP_MASK;
             stm32n6_sdmmc_update_irq(s);
         } else if (vsw_old && !vsw_new) {
-            sdbus_set_voltage(&s->sdbus, SD_VOLTAGE_3_3V);
+            /* sequence left active: the critical-section clock stop ends */
+            s->sta &= ~R_STA_CKSTOP_MASK;
+            stm32n6_sdmmc_update_irq(s);
         }
         return;
     }
@@ -862,17 +1123,57 @@ static void stm32n6_sdmmc_write(void *opaque, hwaddr addr, uint64_t val64,
                           __func__);
             return;
         }
-        s->clkcr = value;
+        s->clkcr = value & CLKCR_WRITABLE_MASK;
         return;
     case A_ARG:
         s->arg = value;
         return;
-    case A_CMD:
-        s->cmd = value;
+    case A_CMD: {
+        uint32_t old = s->cmd;
+        uint32_t new = value & CMD_WRITABLE_MASK;
+
+        if (s->cpsm_active) {
+            /*
+             * RM0486 30.10.4: writing WAITPEND to 0 in the Pending state
+             * moves the CPSM to the Send state immediately.
+             */
+            if ((old & R_CMD_WAITPEND_MASK) && !(new & R_CMD_WAITPEND_MASK)) {
+                s->cmd = old & ~R_CMD_WAITPEND_MASK;
+                stm32n6_sdmmc_send_command(s);
+                return;
+            }
+            /*
+             * RM0486 30.6.4: clearing WAITINT in the Wait state aborts the
+             * interrupt mode; the host sends its own R5 response and the
+             * CPSM completes with CMDREND.
+             */
+            if ((old & R_CMD_WAITINT_MASK) && !(new & R_CMD_WAITINT_MASK)) {
+                s->cmd = old & ~(R_CMD_WAITINT_MASK | R_CMD_CPSMEN_MASK);
+                s->cpsm_active = false;
+                s->respcmd = FIELD_DP32(0, RESPCMD, RESPCMD, 0x3F);
+                s->resp[0] = 0;
+                s->resp[1] = 0;
+                s->resp[2] = 0;
+                s->resp[3] = 0;
+                s->sta |= R_STA_CMDREND_MASK;
+                stm32n6_sdmmc_update_irq(s);
+                return;
+            }
+            qemu_log_mask(LOG_GUEST_ERROR,
+                          "%s: CMD written while CPSMACT = 1\n", __func__);
+            return;
+        }
+
+        s->cmd = new;
         if (s->cmd & R_CMD_CPSMEN_MASK) {
             stm32n6_sdmmc_send_command(s);
         }
+        if (s->dpsm_active && (s->cmd & R_CMD_DTHOLD_MASK)) {
+            /* DTHOLD set while a transfer runs: enter hold at the boundary */
+            stm32n6_sdmmc_data_run(s);
+        }
         return;
+    }
     case A_DTIMER:
         if (s->dpsm_active) {
             qemu_log_mask(LOG_GUEST_ERROR,
@@ -887,38 +1188,43 @@ static void stm32n6_sdmmc_write(void *opaque, hwaddr addr, uint64_t val64,
                           "%s: DLEN written while DPSMACT = 1\n", __func__);
             return;
         }
-        s->dlen = value;
+        s->dlen = value & DLEN_WRITABLE_MASK;
         return;
-    case A_DCTRL:
+    case A_DCTRL: {
+        uint32_t v = value & DCTRL_WRITABLE_MASK;
+
         if (s->dpsm_active) {
             /*
-             * RM0486 30.10.9: DTEN/DBLOCKSIZE/... may only be written when
-             * the DPSM is inactive; FIFORST is the exception (allowed with
-             * DPSMACT = 1 while IDMA is off) and clearing DTEN stops the
-             * transfer (DTEN = 0 is the host-side abort this model exposes).
+             * RM0486 30.10.9: while DPSMACT = 1 only FIFORST may be written
+             * (and only when IDMAEN = 0); it takes effect at a transfer
+             * error or transfer hold, not immediately.
              */
-            if (!(value & R_DCTRL_DTEN_MASK)) {
-                s->dctrl = value;
-                stm32n6_sdmmc_data_stop(s, false);
-            } else if ((value & R_DCTRL_FIFORST_MASK) &&
-                       !stm32n6_sdmmc_idma_enabled(s)) {
-                s->dctrl = value;
-                stm32n6_sdmmc_fifo_reset(s);
+            if ((v & R_DCTRL_FIFORST_MASK) &&
+                !stm32n6_sdmmc_idma_enabled(s)) {
+                if (stm32n6_sdmmc_holding(s)) {
+                    stm32n6_sdmmc_fifo_reset(s);
+                    stm32n6_sdmmc_data_stop(s, true);
+                } else {
+                    s->dctrl |= R_DCTRL_FIFORST_MASK;
+                    stm32n6_sdmmc_update_irq(s);
+                }
             } else {
                 qemu_log_mask(LOG_GUEST_ERROR,
-                              "%s: DCTRL restart ignored while DPSMACT = 1\n",
+                              "%s: DCTRL write ignored while DPSMACT = 1\n",
                               __func__);
             }
             return;
         }
-        s->dctrl = value;
-        if (value & R_DCTRL_DTEN_MASK) {
-            stm32n6_sdmmc_data_start(s);
-            stm32n6_sdmmc_data_run(s);
-        } else {
-            stm32n6_sdmmc_fifo_reset(s);
+
+        /* FIFORST is writable only while DPSMACT = 1, so drop it here. */
+        s->dctrl = v & ~R_DCTRL_FIFORST_MASK;
+        if (s->dctrl & R_DCTRL_DTEN_MASK) {
+            if (stm32n6_sdmmc_data_start(s)) {
+                stm32n6_sdmmc_data_run(s);
+            }
         }
         return;
+    }
     case A_ICR:
         /* write-1-to-clear of the static flags (RM0486 30.10.12) */
         s->sta &= ~(value & STA_STATIC_MASK);
@@ -930,7 +1236,7 @@ static void stm32n6_sdmmc_write(void *opaque, hwaddr addr, uint64_t val64,
         stm32n6_sdmmc_update_irq(s);
         return;
     case A_MASK:
-        s->mask = value;
+        s->mask = value & MASK_WRITABLE_MASK;
         stm32n6_sdmmc_update_irq(s);
         return;
     case A_ACKTIME:
@@ -939,7 +1245,7 @@ static void stm32n6_sdmmc_write(void *opaque, hwaddr addr, uint64_t val64,
                           "%s: ACKTIME written while DPSMACT = 1\n", __func__);
             return;
         }
-        s->acktime = value;
+        s->acktime = value & ACKTIME_WRITABLE_MASK;
         return;
     case A_FIFOTHR:
         if (s->dpsm_active) {
@@ -947,7 +1253,7 @@ static void stm32n6_sdmmc_write(void *opaque, hwaddr addr, uint64_t val64,
                           "%s: FIFOTHR written while DPSMACT = 1\n", __func__);
             return;
         }
-        s->fifothr = value;
+        s->fifothr = value & FIFOTHR_WRITABLE_MASK;
         return;
     case A_IDMACTRL:
         if (s->dpsm_active) {
@@ -956,7 +1262,7 @@ static void stm32n6_sdmmc_write(void *opaque, hwaddr addr, uint64_t val64,
                           __func__);
             return;
         }
-        s->idmactrl = value;
+        s->idmactrl = value & IDMACTRL_WRITABLE_MASK;
         return;
     case A_IDMABSIZE:
         if (s->dpsm_active) {
@@ -965,11 +1271,11 @@ static void stm32n6_sdmmc_write(void *opaque, hwaddr addr, uint64_t val64,
                           __func__);
             return;
         }
-        s->idmabsize = value;
+        s->idmabsize = value & IDMABSIZE_WRITABLE_MASK;
         return;
     case A_IDMABASER:
         /* word aligned, and writable while the DPSM runs (RM0486 30.10.18) */
-        s->idmabaser = value & ~3u;
+        s->idmabaser = value & IDMABASER_WRITABLE_MASK;
         return;
     case A_IDMALAR:
         if (s->dpsm_active) {
@@ -978,7 +1284,7 @@ static void stm32n6_sdmmc_write(void *opaque, hwaddr addr, uint64_t val64,
                           __func__);
             return;
         }
-        s->idmalar = value;
+        s->idmalar = value & IDMALAR_WRITABLE_MASK;
         return;
     case A_IDMABAR:
         if (s->dpsm_active) {
@@ -987,7 +1293,7 @@ static void stm32n6_sdmmc_write(void *opaque, hwaddr addr, uint64_t val64,
                           __func__);
             return;
         }
-        s->idmabar = value & ~3u;
+        s->idmabar = value & IDMABAR_WRITABLE_MASK;
         return;
     case A_RESPCMD:
     case A_RESP1:
